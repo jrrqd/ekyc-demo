@@ -1,0 +1,13 @@
+# Caddyfile — TLS termination for the liveness demo.
+# Replace `liveness.example.com` with your real hostname.
+# Caddy auto-provisions Let's Encrypt certs via the ACME challenge.
+
+liveness.example.com {
+    encode gzip
+    reverse_proxy api:8000
+}
+
+# Optional: a healthcheck at the root
+http://liveness.example.com/health {
+    reverse_proxy api:8000/health
+}
