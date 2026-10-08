@@ -119,7 +119,9 @@ frontend/src/
 - **PAD sampling** is decoupled: `padSampleEveryMs` per duration — 1500ms for 5s, 1200ms for 15s, 1000ms for 30s. ROI is a 96×96 grayscale crop of the face bounding box.
 - **EMAs live on the per-session state object**, never as module-level singletons. `signals/framing.ts` and `signals/mouth.ts` keep their `EMASmoother` inside the `createXState()` factory so two consecutive sessions start fresh — the live capture UI depends on this (the face-guide colour would otherwise be stale).
 - **Framing status** is exposed via `RunOutputs.framingStatus` (`'lost' | 'unsteady' | 'stable'`) and is derived from `updateFraming`'s `areaEMA` (`≥ 0.06`) and `jitterEMA` (`< 0.04`) thresholds. The face guide oval in `CaptureView.tsx` colours itself from this — `lost` is grey, `unsteady` is amber, `stable` is green.
-- **Acquisition gates the timer.** The session is considered "running" only once a usable face is detected (frame ≥ 4% and not lost). Before that, the timer holds at the full duration. The first challenge prompt is issued at `startMs + duration / (numChallenges + 1)` — relative to acquisition time, not session start. Users don't lose seconds waiting for MediaPipe to warm up. Implementation lives in `CaptureView.tsx` around `acquiredAtMsRef` and `phaseRef`.
+- **Three capture phases: `acquiring` → `getready` → `running`.** `acquiring`: no usable face, nothing timed. `getready`: face acquired, a 3s "stay still" countdown runs. `running`: the measured session, and only now does the timer and challenge schedule start. The countdown is enforced, not advisory: if the face drifts out for more than `GET_READY_LOSE_GRACE_MS` (600ms) the user is sent back to `acquiring` and the countdown restarts. The phase chip in the HUD shows Framing / Get ready / Recording.
+- **`beginSession(nowMs)` arms the measured session.** When the countdown ends, `runtime.beginSession(nowMs)` re-times the challenge schedule from that instant and resets every signal state, PAD accumulator, and IoU tracker. Without this, challenges would be spaced across *mount + countdown* instead of the session, and a blink during the countdown would count toward the score. Covered by `src/signals/__tests__/beginSession.test.ts`.
+- **Abort writes nothing.** `finish()` only produces a verdict when `phaseRef.current === 'running'`. Aborting during acquisition or the get-ready countdown calls `onAbort` instead, so a failed attempt never lands in the results table.
 - **GPU delegate with CPU fallback.** `session/landmarker.ts` tries `delegate: 'GPU'` first; if `FaceLandmarker.createFromOptions` throws (common on Firefox, some Chrome versions, macOS browsers with GPU sandboxing issues), it retries with `delegate: 'CPU'`. The selected delegate is exposed via `getDelegate()`. CPU is slower but always available — a user with a working browser always gets a working detector.
 
 ### CaptureView layout (live HUD)
@@ -127,11 +129,12 @@ The video card stacks four layers inside `.video-card`, in DOM order:
 
 1. `<video>` and `<canvas className="overlay">` — the live feed and landmark dots.
 2. `<div className="face-guide">` — a centered dashed oval (4:5 aspect ratio, `min(48%, 260px)` wide). Colour-coded from `framingStatus`. Visible always so users see where to look, even before the camera starts.
-3. `<div className="instruction-banner">` — pinned to the top of the video with a downward gradient. `prompt` text is `1.5rem / 600`. Three states:
-     - No face → "Position your face in the circle" / "Move back until your face fits inside the outline"
-     - Face detected, no challenge issued yet → "Get ready" / "A challenge is coming. Keep your face in the circle."
-     - Active challenge → the prompt text in accent teal + "Challenge N of M" hint
-4. `<div className="hud-row">` — `top: 116px` row under the banner containing the timer (left) and the signal chips (right, single column, fixed order via `CHIP_ORDER`).
+3. `<div className="instruction-banner">` — pinned to the top of the video with a downward gradient. `prompt` text is `1.5rem / 600`, `role="status" aria-live="polite"`. States, in priority order:
+     - Active challenge (running only) → the prompt text in accent teal + "Challenge N of M"
+     - `getready` → "Starting in 3" / "Hold still and keep your face inside the circle."
+     - `acquiring` → "Position your face in the circle" / "The session starts once your face is framed."
+     - running, between challenges → "Keep following the prompts"
+4. `<div className="hud-row">` — `top: 116px` row under the banner. Left: a phase chip (Framing / Get ready / Recording) plus the timer, which shows the full duration until the session is actually running. Right: the signal chips in a single column, fixed order via `CHIP_ORDER`.
 
 Two more overlays sit on top of all four, both `pointer-events: none`:
 
@@ -270,7 +273,7 @@ Open http://localhost:5173/liveness/ (the Vite `base`). The `predev` hook downlo
 
 ### Tests
 ```bash
-cd frontend && npx vitest run      # 30 tests across blink, headPose, gaze, challenge, framing, timeline
+cd frontend && npx vitest run      # 44 tests across blink, headPose, gaze, challenge, framing, timeline, beginSession, routing
 cd backend  && python -m pytest    # 18 tests: CRUD, validation, traversal, cache, headers, migration
 ```
 
@@ -382,7 +385,7 @@ and re-check any number you quote from this file against the code.
 ```bash
 cd frontend
 npx tsc -b --noEmit          # 0 errors required (strict + noUnusedLocals)
-npx vitest run               # 30 tests
+npx vitest run               # 44 tests
 npx vite build               # dist/assets/*.js + dist/liveness/wasm/
 
 cd ../backend

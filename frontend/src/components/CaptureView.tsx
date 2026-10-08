@@ -48,17 +48,43 @@ const PAD_ROI_INTERVAL_MS = 1000;
 /** Give up if no usable face is detected this long after the session mounts. */
 const ACQUIRE_TIMEOUT_MS = 12_000;
 
+/** "Stay still" countdown between face acquisition and the session start. */
+const GET_READY_MS = 3_000;
+
+/**
+ * Grace period before a face lost during the get-ready countdown sends the user
+ * back to framing. Short enough that drifting out feels corrected, long enough
+ * that a single dropped detection frame does not restart the countdown.
+ */
+const GET_READY_LOSE_GRACE_MS = 600;
+
+/**
+ * Session lifecycle.
+ *
+ * acquiring -> the user has no usable face yet, nothing is timed
+ * getready   -> face acquired, a "stay still" countdown is running
+ * running    -> the measured session, challenges and score
+ */
+type CapturePhase = 'acquiring' | 'getready' | 'running';
+
+const PHASE_LABEL: Record<CapturePhase, string> = {
+  acquiring: 'Framing',
+  getready: 'Get ready',
+  running: 'Recording',
+};
+
 export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }: CaptureViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const padCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const startMsRef = useRef<number | null>(null);
   const startIsoRef = useRef<string | null>(null);
-  const phaseRef = useRef<'acquiring' | 'running'>('acquiring');
+  const phaseRef = useRef<CapturePhase>('acquiring');
   const completedRef = useRef(false);
-  const faceReadyRef = useRef(false);
   const acquiredAtMsRef = useRef<number | null>(null);
   const mountMsRef = useRef<number | null>(null);
+  const getReadyUntilRef = useRef<number | null>(null);
+  const getReadyLostAtRef = useRef<number | null>(null);
   const pausedAtRef = useRef<number | null>(null);
   const landmarkerErrorRef = useRef<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -69,7 +95,6 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   onCompleteRef.current = onComplete;
 
   const [remainingMs, setRemainingMs] = useState(duration * 1000);
-  const [faceReady, setFaceReady] = useState(false);
   const [liveSignals, setLiveSignals] = useState<Partial<Record<SignalKind, LiveSignal>>>({});
   const [framingState, setFramingState] = useState<'lost' | 'unsteady' | 'stable'>('lost');
   const [prompt, setPrompt] = useState<PromptState | null>(null);
@@ -78,6 +103,8 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   const [cameraLost, setCameraLost] = useState(false);
   const [acquireExpired, setAcquireExpired] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [capturePhase, setCapturePhase] = useState<CapturePhase>('acquiring');
+  const [getReadyLeft, setGetReadyLeft] = useState(0);
 
   const onAbortRef = useRef(onAbort);
   onAbortRef.current = onAbort;
@@ -152,7 +179,10 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       if (completedRef.current) return;
       completedRef.current = true;
       clearTimer();
-      if (!acquiredAtMsRef.current) {
+      // A verdict is only meaningful once the measured session ran. Aborting
+      // during acquisition or the get-ready countdown writes no row, so a
+      // failed attempt never pollutes the results table.
+      if (phaseRef.current !== 'running' || startIsoRef.current === null) {
         onAbortRef.current?.(reason ?? 'no_face_acquired');
         return;
       }
@@ -160,7 +190,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       onCompleteRef.current({
         sessionId,
         durationS: duration,
-        startedAtIso: startIsoRef.current!,
+        startedAtIso: startIsoRef.current,
         endedAtIso: new Date().toISOString(),
         score: r.score,
         verdict: forcedVerdict ?? r.verdict,
@@ -171,26 +201,48 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       });
     };
 
-    // Wall-clock countdown on an interval rather than the RAF loop, so it keeps
-    // ticking if the video stalls. It is paused while the tab is hidden so a
-    // backgrounded tab cannot silently burn the session.
-    const startCountdown = () => {
+    // One interval drives both the get-ready countdown and the session timer.
+    // It runs on wall clock rather than the RAF loop so it keeps ticking if the
+    // video stalls, and it pauses while the tab is hidden so a backgrounded tab
+    // cannot silently burn through either phase.
+    const startTicker = () => {
       if (timerRef.current) return;
       timerRef.current = setInterval(() => {
-        if (phaseRef.current !== 'running' || startMsRef.current === null) return;
+        const now = performance.now();
         if (document.hidden) {
-          pausedAtRef.current = performance.now();
+          pausedAtRef.current = now;
           return;
         }
-        // Account for time spent hidden so the pause is not counted against
-        // the user when they come back.
+
+        // Shove both deadlines forward by however long we were hidden, so the
+        // pause is not charged to the user.
         if (pausedAtRef.current !== null) {
-          startMsRef.current += performance.now() - pausedAtRef.current;
+          const hidden = now - pausedAtRef.current;
+          if (getReadyUntilRef.current !== null) getReadyUntilRef.current += hidden;
+          if (startMsRef.current !== null) startMsRef.current += hidden;
           pausedAtRef.current = null;
         }
-        const left = Math.max(0, startMsRef.current + duration * 1000 - performance.now());
-        setRemainingMs(left);
-        if (left <= 0) finish();
+
+        if (phaseRef.current === 'getready') {
+          const left = Math.max(0, (getReadyUntilRef.current ?? now) - now);
+          setGetReadyLeft(left);
+          if (left <= 0) {
+            // Arm the measured session exactly now, so challenge timing and the
+            // score both measure from here.
+            runtime.beginSession(now);
+            startMsRef.current = now;
+            startIsoRef.current = new Date().toISOString();
+            phaseRef.current = 'running';
+            setCapturePhase('running');
+          }
+          return;
+        }
+
+        if (phaseRef.current === 'running' && startMsRef.current !== null) {
+          const left = Math.max(0, startMsRef.current + duration * 1000 - now);
+          setRemainingMs(left);
+          if (left <= 0) finish();
+        }
       }, 100);
     };
 
@@ -254,13 +306,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
 
       ctx.clearRect(0, 0, overlay.width, overlay.height);
       const landmarks = result.faceLandmarks?.[0] ?? [];
-      if (landmarks.length > 0) {
-        drawLandmarks(ctx, landmarks, true);
-        if (!faceReadyRef.current) {
-          faceReadyRef.current = true;
-          setFaceReady(true);
-        }
-      }
+      if (landmarks.length > 0) drawLandmarks(ctx, landmarks, true);
 
       const out = runtime.tick({
         landmarks,
@@ -290,13 +336,36 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
         out.faceDetected &&
         out.frameAreaPct > 0.04 &&
         out.framingStatus !== 'lost';
-      if (faceUsable && !acquiredAtMsRef.current) {
+      if (phaseRef.current === 'getready') {
+        // "Stay still" is only meaningful if we actually enforce staying still:
+        // if the face drifts out, send them back to framing and restart.
+        if (faceUsable) {
+          getReadyLostAtRef.current = null;
+        } else {
+          if (getReadyLostAtRef.current === null) getReadyLostAtRef.current = nowMs;
+          else if (nowMs - getReadyLostAtRef.current > GET_READY_LOSE_GRACE_MS) {
+            phaseRef.current = 'acquiring';
+            getReadyUntilRef.current = null;
+            getReadyLostAtRef.current = null;
+            acquiredAtMsRef.current = null;
+            setCapturePhase('acquiring');
+            setGetReadyLeft(0);
+            clearTimer();
+          }
+        }
+      }
+
+      if (faceUsable && phaseRef.current === 'acquiring') {
+        // Face acquired. Enter the get-ready phase rather than starting the
+        // session immediately: the user needs a beat to settle and read the
+        // first instruction before timing begins.
         acquiredAtMsRef.current = nowMs;
-        startMsRef.current = nowMs;
-        startIsoRef.current = new Date().toISOString();
-        phaseRef.current = 'running';
-        startCountdown();
-      } else if (!acquiredAtMsRef.current && mountMsRef.current !== null) {
+        getReadyUntilRef.current = nowMs + GET_READY_MS;
+        setGetReadyLeft(GET_READY_MS);
+        phaseRef.current = 'getready';
+        setCapturePhase('getready');
+        startTicker();
+      } else if (phaseRef.current === 'acquiring' && mountMsRef.current !== null) {
         // Never acquired a face. Give up rather than sitting here forever with
         // the timer frozen at the full duration.
         const waited = nowMs - mountMsRef.current;
@@ -312,9 +381,10 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
           : 'no face detected',
       );
 
-      const activeIndex = out.challenges.findIndex(
-        (c) => c.issuedAtMs <= nowMs && !c.satisfied,
-      );
+      const activeIndex =
+        phaseRef.current === 'running'
+          ? out.challenges.findIndex((c) => c.issuedAtMs <= nowMs && !c.satisfied)
+          : -1;
       const total = out.challenges.length;
       const satisfiedCount = out.challenges.filter((c) => c.satisfied).length;
       const next = activeIndex === -1 ? null : out.challenges[activeIndex];
@@ -356,7 +426,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
     };
   }, [stream, duration, sessionId]);
 
-  const bannerContent = computeBannerContent(prompt, faceReady);
+  const bannerContent = computeBannerContent(capturePhase, getReadyLeft, prompt);
 
   const blocking = landmarkerError || cameraLost || acquireExpired;
 
@@ -367,8 +437,13 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       <div className={`face-guide ${framingState}`} aria-hidden="true" />
       <InstructionBanner content={bannerContent} />
       <div className="hud-row">
-        <div className="timer">{(remainingMs / 1000).toFixed(1)}s</div>
-          <SignalHUD signals={liveSignals} />
+        <div className="hud-left">
+          <span className={`phase-chip ${capturePhase}`}>{PHASE_LABEL[capturePhase]}</span>
+          <div className="timer">
+            {capturePhase === 'running' ? `${(remainingMs / 1000).toFixed(1)}s` : `${duration}s`}
+          </div>
+        </div>
+        <SignalHUD signals={liveSignals} />
       </div>
       {paused && !blocking && (
         <div className="capture-paused" role="status">Paused while the tab is hidden</div>
@@ -399,26 +474,40 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
 }
 
 function computeBannerContent(
+  phase: CapturePhase,
+  getReadyLeftMs: number,
   prompt: PromptState | null,
-  faceReady: boolean,
 ): { prompt: string; hint: string; urgent: boolean } {
-  if (prompt) {
+  // An active challenge always wins: it is the thing the user must do next.
+  if (phase === 'running' && prompt) {
     return {
       prompt: prompt.text,
       hint: `Challenge ${prompt.index} of ${prompt.total}`,
       urgent: true,
     };
   }
-  if (!faceReady) {
+
+  if (phase === 'getready') {
+    const seconds = Math.max(1, Math.ceil(getReadyLeftMs / 1000));
+    return {
+      prompt: `Starting in ${seconds}`,
+      hint: 'Hold still and keep your face inside the circle.',
+      urgent: true,
+    };
+  }
+
+  if (phase === 'acquiring') {
     return {
       prompt: 'Position your face in the circle',
-      hint: 'Move back until your face fits inside the outline',
+      hint: 'The session starts once your face is framed.',
       urgent: false,
     };
   }
+
+  // Running, but between challenges.
   return {
-    prompt: 'Get ready',
-    hint: 'A challenge is coming. Keep your face in the circle.',
+    prompt: 'Keep following the prompts',
+    hint: 'Watch the screen for the next instruction.',
     urgent: false,
   };
 }

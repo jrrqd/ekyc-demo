@@ -40,17 +40,21 @@ export interface RunOutputs {
 }
 
 export function createSessionRuntime(duration: Duration, issuedAtMs: number) {
-  const blink = createBlinkState();
-  const mouth = createMouthState();
-  const head = createHeadPoseState();
-  const gaze = createGazeState();
+  // These are `let` because beginSession() re-arms them once the get-ready
+  // countdown finishes. Anything observed before that is pre-roll, not part of
+  // the measured session.
+  let blink = createBlinkState();
+  let mouth = createMouthState();
+  let head = createHeadPoseState();
+  let gaze = createGazeState();
   const framing = createFramingState();
   const pad = new PadReducer();
   pad.reset();
 
   const cfg = DURATION_CONFIG[duration];
   const challengeKinds = pickRandomChallenges(cfg.numChallenges);
-  const runtimes = challengeRuntime(challengeKinds, duration * 1000, issuedAtMs);
+  // Challenges are timed from the real session start, not from construction.
+  let runtimes = challengeRuntime(challengeKinds, duration * 1000, issuedAtMs);
   let lastFrameBox: BoundingBox | null = null;
   let iouAccum = 0;
   let iouCount = 0;
@@ -70,6 +74,27 @@ export function createSessionRuntime(duration: Duration, issuedAtMs: number) {
   }
 
   return {
+    /**
+     * Arm the measured session at `nowMs`.
+     *
+     * Called when the get-ready countdown ends. Re-times the challenge schedule
+     * so prompts are spaced across the session rather than across mount-plus-
+     * countdown, and discards anything observed during the countdown: a blink
+     * or a PAD sample from before the session started must not count toward it.
+     */
+    beginSession(nowMs: number): void {
+      blink = createBlinkState();
+      mouth = createMouthState();
+      head = createHeadPoseState();
+      gaze = createGazeState();
+      pad.reset();
+      runtimes = challengeRuntime(challengeKinds, duration * 1000, nowMs);
+      lastFrameBox = null;
+      iouAccum = 0;
+      iouCount = 0;
+      lastPadSampleMs = 0;
+    },
+
     tick(input: RunInputs): RunOutputs {
       const { landmarks, blendshapes, matrix, videoWidth, videoHeight, nowMs, padCanvas } = input;
       const faceDetected = landmarks.length > 0;

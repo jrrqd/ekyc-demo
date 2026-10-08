@@ -1068,3 +1068,33 @@ select:focus-visible, input:focus-visible, button:focus-visible {
   .timeline-row { grid-template-columns: 1fr auto; }
   .timeline-track { grid-column: 1 / -1; }
 }
+
+/* Phase chip + timer cluster in the capture HUD. */
+.hud-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: auto;
+}
+.phase-chip {
+  font-family: var(--font-mono);
+  font-size: var(--t-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  padding: 4px 10px;
+  border-radius: var(--r-1);
+  background: var(--bg-overlay);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid var(--line);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.phase-chip.getready {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.phase-chip.running {
+  color: var(--text-primary);
+  border-color: var(--line-strong);
+}

@@ -14,7 +14,8 @@ A browser-side liveness + presentation-attack-detection demo. MediaPipe FaceLand
 - Pick a camera from all detected `videoinput` devices.
 - Pick a session duration: 5s / 15s / 30s.
 - Runs active liveness signals concurrently: blink (EAR), mouth (`jawOpen`), head pose (yaw/pitch), gaze (iris offset), plus randomized challenge prompts.
-- Live capture HUD: a centered oval face guide that goes amber then teal as framing improves, a large top banner carrying the current instruction and challenge progress, and live signal chips top-right with hover-to-reveal provenance.
+- Three-step flow: frame your face (oval guide turns teal), a 3-second "hold still" countdown, then the timed session with randomized challenges.
+- Live capture HUD: a centered oval face guide that goes amber then teal as framing improves, a large top banner carrying the current instruction and challenge progress, a phase chip (Framing / Get ready / Recording), and live signal chips top-right with hover-to-reveal provenance.
 - Heuristic PAD: flat texture, screen moire, hue drift, rigid framing, specular hotspot.
 - Result JSON posted to `/api/sessions`; results page at `/s/{session_id}`.
 
@@ -41,7 +42,7 @@ Open http://localhost:5173/liveness/
 
 ## Tests
 ```bash
-cd frontend && npx vitest run    # 30 tests
+cd frontend && npx vitest run    # 44 tests
 cd backend  && python -m pytest  # 18 tests
 ```
 
