@@ -101,6 +101,10 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   const mountMsRef = useRef<number | null>(null);
   const getReadyUntilRef = useRef<number | null>(null);
   const getReadyLostAtRef = useRef<number | null>(null);
+  // Tracks whether the detector ever returned any landmarks during this step.
+  // Used at the 12s timeout to choose between 'no_face_acquired' and
+  // 'face_too_small', which point the user at different fixes.
+  const faceEverDetectedRef = useRef(false);
   const pausedAtRef = useRef<number | null>(null);
   const landmarkerErrorRef = useRef<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -118,6 +122,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   const [landmarkerError, setLandmarkerError] = useState<string | null>(null);
   const [cameraLost, setCameraLost] = useState(false);
   const [acquireExpired, setAcquireExpired] = useState(false);
+  const [abortReason, setAbortReason] = useState<string>('no_face_acquired');
   const [paused, setPaused] = useState(false);
   const [cameraBlack, setCameraBlack] = useState(false);
   const [capturePhase, setCapturePhase] = useState<CapturePhase>('acquiring');
@@ -381,10 +386,11 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       // visible enough to draw landmarks should also have enough area to
       // start the timer. This means the user doesn't lose seconds waiting
       // for MediaPipe to warm up.
-      const faceUsable =
-        out.faceDetected &&
-        out.frameAreaPct > 0.04 &&
-        out.framingStatus !== 'lost';
+      // framingStatus is the single source of truth. The previous literal
+      // `frameAreaPct > 0.04` silently disagreed with framing.ts (which gates
+      // 'lost' on areaEMA < 0.06) and produced a no-face error for a face that
+      // was detected but at the wrong distance.
+      const faceUsable = out.faceDetected && out.framingStatus !== 'lost';
       if (phaseRef.current === 'getready') {
         // "Stay still" is only meaningful if we actually enforce staying still:
         // if the face drifts out, send them back to framing and restart.
@@ -415,12 +421,16 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
         setCapturePhase('getready');
         startTicker();
       } else if (phaseRef.current === 'acquiring' && mountMsRef.current !== null) {
-        // Never acquired a face. Give up rather than sitting here forever with
-        // the timer frozen at the full duration.
+        // Never acquired a usable face. Give up rather than sitting here forever
+        // with the timer frozen at the full duration. The reason depends on
+        // whether the detector ever returned any landmarks: a face that was
+        // never seen points the user at lighting or permission; a face that
+        // was found but did not fill the frame points them at distance.
         const waited = nowMs - mountMsRef.current;
         if (waited > ACQUIRE_TIMEOUT_MS) {
           setAcquireExpired(true);
-          finish('fail', 'no_face_acquired');
+          setAbortReason(faceEverDetectedRef.current ? 'face_too_small' : 'no_face_acquired');
+          finish('fail', faceEverDetectedRef.current ? 'face_too_small' : 'no_face_acquired');
         }
       }
       setFramingState(out.framingStatus);
@@ -517,8 +527,10 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
           )}
           {acquireExpired && (
             <>
-              <strong>No face detected.</strong> Make sure you are in good light and
-              face the camera, then start a new session.
+              <strong>{abortReason === 'face_too_small' ? 'Move closer' : 'No face detected'}.</strong>{' '}
+              {abortReason === 'face_too_small'
+                ? 'Your face was found but it did not fill enough of the frame. Move closer to the camera and start a new session.'
+                : 'Make sure you are in good light and face the camera, then start a new session.'}
             </>
           )}
         </div>
