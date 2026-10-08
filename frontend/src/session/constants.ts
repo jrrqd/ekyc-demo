@@ -48,8 +48,6 @@ export const CHALLENGE_WEIGHT = 0.20;
 export const ABORT_MESSAGES: Record<string, string> = {
   no_face_acquired:
     'No face was detected in time. Make sure you are facing the camera in good light.',
-  face_too_small:
-    'Your face was found but it did not fill enough of the frame. Move closer to the camera and start a new session.',
   camera_disconnected:
     'The camera stopped delivering frames. Reconnect it or close any other app using it.',
   camera_black_frames:
