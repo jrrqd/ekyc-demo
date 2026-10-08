@@ -59,6 +59,21 @@ const GET_READY_MS = 3_000;
 const GET_READY_LOSE_GRACE_MS = 600;
 
 /**
+ * Black-frame watchdog.
+ *
+ * A camera can stay `active` and report valid dimensions while decoding every
+ * frame to black, which fires neither `ended` nor `mute`. Without this the user
+ * watches an empty box for ACQUIRE_TIMEOUT_MS and is then bounced to setup with
+ * no explanation. MediaPipe is also fed the empty frames and returns a
+ * degenerate landmark cluster, which is what the bogus "face 0.0% of frame"
+ * readout actually was.
+ */
+const BLACK_LUMA_THRESHOLD = 4;
+const BLACK_HOLD_MS = 1_500;
+const BLACK_PROBE_INTERVAL_MS = 400;
+const BLACK_PROBE_SIZE = 32;
+
+/**
  * Session lifecycle.
  *
  * acquiring -> the user has no usable face yet, nothing is timed
@@ -77,6 +92,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const padCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const startMsRef = useRef<number | null>(null);
   const startIsoRef = useRef<string | null>(null);
   const phaseRef = useRef<CapturePhase>('acquiring');
@@ -103,8 +119,11 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   const [cameraLost, setCameraLost] = useState(false);
   const [acquireExpired, setAcquireExpired] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [cameraBlack, setCameraBlack] = useState(false);
   const [capturePhase, setCapturePhase] = useState<CapturePhase>('acquiring');
   const [getReadyLeft, setGetReadyLeft] = useState(0);
+
+  const cameraBlackRef = useRef(false);
 
   const onAbortRef = useRef(onAbort);
   onAbortRef.current = onAbort;
@@ -150,6 +169,18 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       padCanvasRef.current.height = PAD_ROI_SIZE;
     }
     const padCtx = padCanvasRef.current.getContext('2d', { willReadFrequently: true })!;
+
+    if (!probeCanvasRef.current) {
+      probeCanvasRef.current = document.createElement('canvas');
+      probeCanvasRef.current.width = BLACK_PROBE_SIZE;
+      probeCanvasRef.current.height = BLACK_PROBE_SIZE;
+    }
+    const probeCtx = probeCanvasRef.current.getContext('2d', { willReadFrequently: true })!;
+
+    // Black-frame state lives in refs: the tick closure is created once, so
+    // reading it from state would capture a stale value forever.
+    let blackSince: number | null = null;
+    let lastBlackProbeMs = 0;
 
     const overlay = overlayRef.current!;
     const ctx = overlay.getContext('2d')!;
@@ -275,6 +306,24 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       }
       lastVideoTime = v.currentTime;
       const nowMs = performance.now();
+
+      // Watch for black frames before spending any work on detection.
+      if (nowMs - lastBlackProbeMs > BLACK_PROBE_INTERVAL_MS) {
+        lastBlackProbeMs = nowMs;
+        if (meanLuma(v, probeCanvasRef.current!, probeCtx) < BLACK_LUMA_THRESHOLD) {
+          if (blackSince === null) blackSince = nowMs;
+          else if (nowMs - blackSince > BLACK_HOLD_MS && !cameraBlackRef.current) {
+            cameraBlackRef.current = true;
+            setCameraBlack(true);
+            finish('fail', 'camera_black_frames');
+            return;
+          }
+          setDebugInfo('camera is delivering black frames');
+          raf = requestAnimationFrame(tick);
+          return;
+        }
+        blackSince = null;
+      }
 
       // Resolve the landmarker once and cache it on the closure. Awaiting
       // getFaceLandmarker() on every frame adds a microtask hop per frame for
@@ -428,7 +477,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
 
   const bannerContent = computeBannerContent(capturePhase, getReadyLeft, prompt);
 
-  const blocking = landmarkerError || cameraLost || acquireExpired;
+  const blocking = landmarkerError || cameraLost || acquireExpired || cameraBlack;
 
   return (
     <div className="video-card">
@@ -458,6 +507,12 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
           {cameraLost && (
             <>
               <strong>Camera disconnected.</strong> Reconnect it and start a new session.
+            </>
+          )}
+          {cameraBlack && (
+            <>
+              <strong>Black frames.</strong> The camera is active but every frame
+              is empty. Close any other app using the camera, then start again.
             </>
           )}
           {acquireExpired && (
@@ -529,6 +584,23 @@ function InstructionBanner({ content }: { content: { prompt: string; hint: strin
 }
 
 const CHIP_ORDER: SignalKind[] = ['blink', 'mouth', 'headPose', 'gaze'];
+
+/** Rec.709 mean luminance of a downscaled video frame. */
+function meanLuma(video: HTMLVideoElement, canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D): number {
+  try {
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+    }
+    return sum / (data.length / 4);
+  } catch {
+    // getImageData can throw on a tainted canvas; assume usable rather than
+    // declaring the camera black on a read failure.
+    return 255;
+  }
+}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;

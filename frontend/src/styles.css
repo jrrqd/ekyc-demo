@@ -1098,3 +1098,14 @@ select:focus-visible, input:focus-visible, button:focus-visible {
   color: var(--text-primary);
   border-color: var(--line-strong);
 }
+
+/* Reason a session ended without a verdict, shown on the setup screen. */
+.notice {
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--state-warn);
+  border-radius: var(--r-2);
+  background: var(--bg-overlay);
+  color: var(--text-primary);
+  font-size: var(--t-sm);
+}

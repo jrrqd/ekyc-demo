@@ -4,6 +4,7 @@ import { DurationSelect } from './components/DurationSelect';
 import { CaptureView } from './components/CaptureView';
 import { ResultView } from './components/ResultView';
 import { openStream, stopStream } from './session/camera';
+import { abortMessage } from './session/constants';
 import { apiSessionUrl, apiSessionsUrl, isValidSessionId, sessionIdFromPath } from './session/api';
 import type { Duration, SessionResultPayload } from './types';
 
@@ -21,6 +22,9 @@ export function App() {
   const [sessionId, setSessionId] = useState(newSessionId);
   const [payload, setPayload] = useState<SessionResultPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Why the last session ended without a verdict, so the bounce back to setup
+  // is explained rather than silent.
+  const [notice, setNotice] = useState<string | null>(null);
   // Shareable results route: /<base>/s/<sessionId>
   const [sharedId] = useState(() => sessionIdFromPath(window.location.pathname));
   const [shared, setShared] = useState<SessionResultPayload | null>(null);
@@ -85,12 +89,6 @@ export function App() {
     });
   }, []);
 
-  const releaseStream = useCallback(() => {
-    stopStream(streamRef.current);
-    streamRef.current = null;
-    setStream(null);
-  }, []);
-
   // Reopen the stream on the newly selected device. The dropdown previously
   // only changed a label while the feed stayed on the original camera.
   const switchCamera = useCallback(
@@ -116,24 +114,43 @@ export function App() {
     [],
   );
 
-  function startCapture(s: MediaStream) {
-    if (!s.active) {
-      // Tracks were ended somewhere unexpected. Re-acquire on the next render.
-      releaseStream();
+  /**
+   * Open a dedicated track for the capture phase.
+   *
+   * The preview and the capture view each own their own <video> element, so
+   * going to capture unmounts the element the stream was playing in. Handing
+   * the existing stream to a fresh element can leave that element live but
+   * black: the track stays `active` and still reports valid dimensions, while
+   * every decoded frame is empty. Re-opening the track sidesteps the re-bind
+   * entirely. MediaPipe stays warm, since the landmarker is a module singleton.
+   */
+  async function startCapture() {
+    setNotice(null);
+    let next: MediaStream;
+    try {
+      next = await openStream(cameraId);
+    } catch {
+      setNotice('Could not start the camera. Check browser permissions and close any other app using it.');
       return;
     }
-    adoptStream(s);
-    // A retry keeps the same session id and the live stream, so MediaPipe is
-    // already warm and the user does not re-grant camera access.
+    if (!next.active) {
+      stopStream(next);
+      setNotice('The camera could not be started. Close any other app that might be using it.');
+      return;
+    }
+    stopStream(streamRef.current);
+    streamRef.current = next;
+    setStream(next);
     if (phase === 'result') setSessionId(newSessionId());
     setPhase('capture');
   }
 
   // Session ended without a verdict (no face, camera pulled). Return to setup
   // but keep the live stream so a retry is immediate.
-  const handleAbort = useCallback(() => {
+  const handleAbort = useCallback((reason: string) => {
     setPhase('setup');
     setSessionId(newSessionId());
+    setNotice(abortMessage(reason));
   }, []);
 
   async function onComplete(p: SessionResultPayload) {
@@ -206,6 +223,12 @@ export function App() {
         </p>
       </div>
 
+      {phase === 'setup' && notice && (
+        <p className="notice" role="alert">
+          {notice}
+        </p>
+      )}
+
       {phase === 'setup' && (
         <div className="stage">
           <div className="video-card">
@@ -241,7 +264,7 @@ export function App() {
                 <button
                   className="primary"
                   disabled={!stream || !cameraId}
-                  onClick={() => stream && startCapture(stream)}
+                  onClick={() => void startCapture()}
                 >
                   Start session
                 </button>

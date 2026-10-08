@@ -150,8 +150,25 @@ Three more overlays sit on top of all four, all `pointer-events: none`:
 - `.capture-paused` (centred) while `document.hidden`, since rAF stops in a background tab.
 
 Session aborts (`onAbort`) fire when no usable face is found within
-`ACQUIRE_TIMEOUT_MS` (12s) or the camera track ends. Both route back to setup
-without writing a row, so a failed attempt never pollutes the results table.
+`ACQUIRE_TIMEOUT_MS` (12s), when the camera track ends, or when the
+**black-frame watchdog** fires. Both route back to setup without writing a row,
+so a failed attempt never pollutes the results table.
+
+**Black-frame watchdog.** `CaptureView` downscales the video to 32x32 every
+`BLACK_PROBE_INTERVAL_MS` (400ms) and takes mean Rec.709 luminance. Below
+`BLACK_LUMA_THRESHOLD` (4) for more than `BLACK_HOLD_MS` (1.5s) it aborts with
+`camera_black_frames`. This exists because a camera can stay `active` and report
+valid dimensions while decoding every frame to black, which fires neither
+`ended` nor `mute`. Two reasons this matters: the user gets a real message in
+~1.5s instead of a 12s silent wait, and MediaPipe is never fed empty frames.
+Those empty frames were the actual source of the bogus `face 0.0% of frame`
+readout, since the detector returned a degenerate 478-point cluster.
+
+**Capture gets its own track.** The preview and capture views each own a
+`<video>` element, so entering capture unmounts the one the stream was playing
+in. Handing that stream to a fresh element can leave it live but black.
+`startCapture()` therefore opens a dedicated track. MediaPipe stays warm because
+the landmarker is a module singleton, so this costs no model reload.
 
 ### The shareable results route
 
@@ -205,6 +222,9 @@ Each of these was a real bug found in review. Reverting any of them reintroduces
 | SPA catch-all | `FileResponse(DIST_DIR / full_path)`, no containment check | `resolve()` then `is_relative_to(DIST_DIR)` |
 | Static assets | mounted at `/assets` while the site serves from `$SITE_BASE`, so hashed JS fell through to the SPA shell with `no-cache` | mounted at `{SITE_BASE}/assets`, immutable |
 | `look_left` / typing | `kind: 'challenge' as any` type lie | own `ChallengeResult` type + `never` exhaustiveness check |
+| Capture video | reused the preview `MediaStream` on a fresh `<video>`; the element could stay `active` and report dimensions while decoding **every frame to black** | `startCapture()` opens a dedicated track per capture phase (`App.tsx`) |
+| Black frames | undetected: `ended`/`mute` never fire, MediaPipe returns a degenerate landmark cluster, user saw a bogus `face 0.0%` then a silent bounce after 12s | `meanLuma` watchdog (`CaptureView.tsx`) aborts in ~1.5s with `camera_black_frames` |
+| Abort feedback | `onAbort(reason)` was called with a reason and `App.handleAbort` ignored it, so every abort bounced silently | `abortMessage(reason)` in `constants.ts`, rendered as `.notice` on setup |
 
 ---
 
@@ -273,7 +293,7 @@ Open http://localhost:5173/liveness/ (the Vite `base`). The `predev` hook downlo
 
 ### Tests
 ```bash
-cd frontend && npx vitest run      # 44 tests across blink, headPose, gaze, challenge, framing, timeline, beginSession, routing
+cd frontend && npx vitest run      # 47 tests across blink, headPose, gaze, challenge, framing, timeline, beginSession, routing
 cd backend  && python -m pytest    # 18 tests: CRUD, validation, traversal, cache, headers, migration
 ```
 
@@ -385,7 +405,7 @@ and re-check any number you quote from this file against the code.
 ```bash
 cd frontend
 npx tsc -b --noEmit          # 0 errors required (strict + noUnusedLocals)
-npx vitest run               # 44 tests
+npx vitest run               # 47 tests
 npx vite build               # dist/assets/*.js + dist/liveness/wasm/
 
 cd ../backend
