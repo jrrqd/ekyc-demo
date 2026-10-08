@@ -261,3 +261,47 @@ def test_existing_database_is_migrated(tmp_path, monkeypatch):
     assert c.get("/api/sessions/s_legacy").status_code == 200
     r = c.post("/api/sessions", json=payload(sessionId="s_after_migration"))
     assert r.status_code == 201
+
+
+def test_passed_at_ms_survives_the_round_trip(client):
+    """The results timeline reads passedAtMs.
+
+    Pydantic silently drops fields it does not declare, so if this regresses the
+    timeline renders empty for every real result with no error anywhere.
+    """
+    client.post(
+        "/api/sessions",
+        json=payload(
+            signals={
+                "blink": {
+                    "kind": "blink",
+                    "status": "pass",
+                    "weight": 0.2,
+                    "observed": 1,
+                    "required": 1,
+                    "passedAtMs": 3200,
+                },
+            }
+        ),
+    )
+    body = client.get("/api/sessions/s_test_1").json()
+    assert body["signals"]["blink"]["passedAtMs"] == 3200
+
+
+def test_passed_at_ms_is_optional(client):
+    r = client.post("/api/sessions", json=payload())
+    assert r.status_code == 201
+
+
+def test_passed_at_ms_out_of_range_rejected(client):
+    bad = {
+        "blink": {
+            "kind": "blink",
+            "status": "pass",
+            "weight": 0.2,
+            "observed": 1,
+            "required": 1,
+            "passedAtMs": -5,
+        },
+    }
+    assert client.post("/api/sessions", json=payload(signals=bad)).status_code == 422

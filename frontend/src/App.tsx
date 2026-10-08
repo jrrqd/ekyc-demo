@@ -4,7 +4,7 @@ import { DurationSelect } from './components/DurationSelect';
 import { CaptureView } from './components/CaptureView';
 import { ResultView } from './components/ResultView';
 import { openStream, stopStream } from './session/camera';
-import { apiSessionUrl, apiSessionsUrl, sessionIdFromPath } from './session/api';
+import { apiSessionUrl, apiSessionsUrl, isValidSessionId, sessionIdFromPath } from './session/api';
 import type { Duration, SessionResultPayload } from './types';
 
 function newSessionId(): string {
@@ -44,6 +44,12 @@ export function App() {
   useEffect(() => {
     if (!sharedId) return;
     let cancelled = false;
+    if (!isValidSessionId(sharedId)) {
+      // A results path with an unusable id. Show not-found rather than
+      // silently rendering the live camera app.
+      setSharedState('missing');
+      return;
+    }
     setSharedState('loading');
     fetch(apiSessionUrl(sharedId))
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
@@ -161,7 +167,8 @@ export function App() {
             <h1>Result not found</h1>
             <p>
               No session with the id <code>{sharedId}</code> is stored on this
-              server. It may have been created on a different deployment.
+              server. It may have been created on a different deployment, or the
+              link may be incomplete.
             </p>
             <button onClick={leaveSharedView}>Run your own session</button>
           </div>

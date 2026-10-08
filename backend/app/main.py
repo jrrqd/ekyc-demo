@@ -106,6 +106,10 @@ class SignalResult(BaseModel):
     weight: float = Field(..., ge=0, le=1)
     observed: int = Field(..., ge=0, le=1000)
     required: int = Field(..., ge=0, le=1000)
+    # When the signal first passed, ms since session start. Drives the results
+    # timeline. Pydantic drops undeclared fields, so this must stay in the model
+    # or the timeline renders empty.
+    passedAtMs: Optional[int] = Field(None, ge=0, le=3_600_000)
     notes: Optional[str] = Field(None, max_length=200)
 
 

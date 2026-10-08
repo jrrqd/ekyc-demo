@@ -153,12 +153,16 @@ without writing a row, so a failed attempt never pollutes the results table.
 ### The shareable results route
 
 `/liveness/s/<sessionId>` is served as the SPA shell by the backend. `App.tsx`
-parses the id out of `location.pathname` with `sessionIdFromPath()` (which
-validates the `s_<base36>_<base36>` shape so a stray path cannot become an
-arbitrary API call), fetches `apiSessionUrl(id)`, and renders `ResultView`
-instead of the live app. Because the id is read once on mount, navigating
-between results needs a full page load: use `leaveSharedView()` to return to
-`/liveness/`.
+parses the id out of `location.pathname` with `sessionIdFromPath()`, fetches
+`apiSessionUrl(id)`, and renders `ResultView` instead of the live app. Because
+the id is read once on mount, navigating between results needs a full page
+load: use `leaveSharedView()` to return to `/liveness/`.
+
+`sessionIdFromPath()` returns the raw id whenever the path *is* a results
+route, and `isValidSessionId()` separately decides whether it is usable. That
+split matters: returning `null` for a malformed id silently drops the visitor
+onto the live camera app, which reads as a broken page. A bad id must render
+"Result not found" instead. Covered by `src/session/__tests__/api.test.ts`.
 
 ### Adding a new signal
 1. Add a module under `frontend/src/signals/` exporting `createXState`, `updateX`, `xSignal`.
