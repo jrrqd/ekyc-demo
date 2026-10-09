@@ -27,6 +27,13 @@ export interface RunInputs {
   padCanvas: HTMLCanvasElement | null;
 }
 
+export interface SelfieCandidate {
+  /** Caller fills in the data URL; runtime only signals that this frame is worth keeping. */
+  keep: boolean;
+  yawDeg: number;
+  eyeOpen: boolean;
+}
+
 export interface RunOutputs {
   signals: Record<'blink' | 'mouth' | 'headPose' | 'gaze', SignalResult>;
   pad: PadFinding[];
@@ -37,6 +44,7 @@ export interface RunOutputs {
   faceDetected: boolean;
   frameAreaPct: number;
   framingStatus: 'lost' | 'unsteady' | 'stable';
+  selfie: SelfieCandidate;
 }
 
 export function createSessionRuntime(duration: Duration, issuedAtMs: number) {
@@ -59,6 +67,9 @@ export function createSessionRuntime(duration: Duration, issuedAtMs: number) {
   let iouAccum = 0;
   let iouCount = 0;
   let lastPadSampleMs = 0;
+  let lastSelfieMs = 0;
+  const SELFIE_INTERVAL_MS = 500;
+  const SELFIE_YAW_MAX = 10;
 
   // Precompute the required-counts map once so the per-frame path never
   // allocates or calls Array.includes.
@@ -93,6 +104,7 @@ export function createSessionRuntime(duration: Duration, issuedAtMs: number) {
       iouAccum = 0;
       iouCount = 0;
       lastPadSampleMs = 0;
+      lastSelfieMs = 0;
     },
 
     tick(input: RunInputs): RunOutputs {
@@ -167,6 +179,14 @@ export function createSessionRuntime(duration: Duration, issuedAtMs: number) {
         lastPadSampleMs = nowMs;
       }
 
+      const eyeOpen = eyeBlinkLeft < 0.3 && eyeBlinkRight < 0.3;
+      const selfieKeep =
+        faceDetected &&
+        Math.abs(yawDeg) < SELFIE_YAW_MAX &&
+        eyeOpen &&
+        nowMs - lastSelfieMs > SELFIE_INTERVAL_MS;
+      if (selfieKeep) lastSelfieMs = nowMs;
+
       return {
         signals: buildSignals(),
         pad: pad.result(),
@@ -177,6 +197,7 @@ export function createSessionRuntime(duration: Duration, issuedAtMs: number) {
         faceDetected,
         frameAreaPct: framing.areaEMA,
         framingStatus: faceDetected ? framingStatus(framing) : 'lost',
+        selfie: { keep: selfieKeep, yawDeg, eyeOpen },
       };
     },
 

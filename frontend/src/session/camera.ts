@@ -16,11 +16,20 @@ export async function listCameras(): Promise<CameraDevice[]> {
 
 export async function openStream(
   deviceId: string | null,
+  facing: 'user' | 'environment' = 'user',
 ): Promise<MediaStream> {
   const constraints: MediaStreamConstraints = {
     video: deviceId
-      ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
-      : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+      ? {
+          deviceId: { exact: deviceId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        }
+      : {
+          facingMode: { ideal: facing },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
     audio: false,
   };
   return navigator.mediaDevices.getUserMedia(constraints);

@@ -12,10 +12,14 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 5173,
     proxy: {
-      // The app calls <base>/api/sessions, so both the bare and the
-      // base-prefixed form need to reach the FastAPI dev server.
+      // The app calls <base>/api/..., so the base-prefixed form must reach
+      // FastAPI with the /liveness prefix stripped. `${BASE}api` (not
+      // `${BASE}/api`) avoids a double slash when BASE already ends in /.
       '/api': 'http://localhost:8000',
-      [`${BASE}/api`]: 'http://localhost:8000',
+      [`${BASE.replace(/\/$/, '')}/api`]: {
+        target: 'http://localhost:8000',
+        rewrite: (path) => path.replace(new RegExp(`^${BASE.replace(/\/$/, '')}`), ''),
+      },
     },
   },
   build: {

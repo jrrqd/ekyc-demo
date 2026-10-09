@@ -33,6 +33,7 @@ export interface FaceDetectionResult {
 /** The subset of the MediaPipe FaceLandmarker API this app actually uses. */
 export interface FaceLandmarkerLike {
   detectForVideo(video: HTMLVideoElement, timestampMs: number): FaceDetectionResult;
+  detect?(image: HTMLCanvasElement | HTMLImageElement | ImageBitmap): FaceDetectionResult;
   close(): void;
 }
 
@@ -153,4 +154,47 @@ export function closeFaceLandmarker(): void {
   landmarker = null;
   pending = null;
   modulePromise = null;
+}
+
+let imageLandmarker: FaceLandmarkerLike | null = null;
+let imagePending: Promise<FaceLandmarkerLike> | null = null;
+
+/**
+ * A separate IMAGE-mode landmarker for still photos (ID card portraits).
+ * Shares the vendored fileset with the video landmarker but cannot share the
+ * instance: MediaPipe forbids mixing VIDEO and IMAGE on one landmarker.
+ */
+export async function getImageFaceLandmarker(): Promise<FaceLandmarkerLike> {
+  if (imageLandmarker) return imageLandmarker;
+  if (imagePending) return imagePending;
+
+  imagePending = (async () => {
+    const mod = await loadModule();
+    const fileset = await mod.FilesetResolver.forVisionTasks(WASM_BASE);
+    const tryCreate = async (del: 'GPU' | 'CPU') =>
+      mod.FaceLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: MODEL_URL, delegate: del },
+        outputFaceBlendshapes: false,
+        outputFacialTransformationMatrixes: false,
+        runningMode: 'IMAGE',
+        numFaces: 1,
+      });
+    let fl: FaceLandmarkerLike;
+    try {
+      fl = await tryCreate('GPU');
+    } catch {
+      fl = await tryCreate('CPU');
+    }
+    imageLandmarker = fl;
+    return fl;
+  })();
+  return imagePending;
+}
+
+export async function detectFaceInImage(
+  image: HTMLCanvasElement | HTMLImageElement | ImageBitmap,
+): Promise<FaceDetectionResult> {
+  const fl = await getImageFaceLandmarker();
+  if (!fl.detect) throw new Error('IMAGE-mode landmarker missing detect()');
+  return fl.detect(image);
 }

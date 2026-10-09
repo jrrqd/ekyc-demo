@@ -4,11 +4,11 @@ import {
   type FaceDetectionResult,
   type FaceLandmarkerLike,
 } from '../session/landmarker';
-import { drawLandmarks } from '../pad/roi';
 import { createSessionRuntime } from '../session/runtime';
 import type {
   Duration,
   Provenance,
+  SelfieCrop,
   SessionResultPayload,
   SignalKind,
   SignalStatus,
@@ -18,6 +18,8 @@ import { SIGNAL_LABEL } from '../session/constants';
 import { InfoTip, ProvenanceBody } from './InfoTip';
 import { PROVENANCE } from './provenance';
 import { drawRoi } from '../pad/roi';
+import { DEFAULT_OVAL, faceInOval } from '../signals/framing';
+import { cropNormalizedBox } from '../ekyc/imagePrep';
 
 export interface CaptureViewProps {
   stream: MediaStream;
@@ -26,6 +28,12 @@ export interface CaptureViewProps {
   onComplete: (payload: SessionResultPayload) => void;
   /** Called when the session ends without a verdict (camera lost, user gave up). */
   onAbort?: (reason: string) => void;
+  /** Full liveness session, or a short confirm-with-face capture. */
+  mode?: 'liveness' | 'confirm';
+  /** Up to 4 frontal selfie crops collected during the measured session. */
+  onSelfies?: (crops: SelfieCrop[]) => void;
+  /** Hide the technical signal chips behind a Details toggle. */
+  compact?: boolean;
 }
 
 interface LiveSignal {
@@ -88,11 +96,22 @@ const PHASE_LABEL: Record<CapturePhase, string> = {
   running: 'Recording',
 };
 
-export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }: CaptureViewProps) {
+export function CaptureView({
+  stream,
+  duration,
+  sessionId,
+  onComplete,
+  onAbort,
+  mode = 'liveness',
+  onSelfies,
+  compact = true,
+}: CaptureViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const padCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const probeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const selfieCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const selfiesRef = useRef<SelfieCrop[]>([]);
   const startMsRef = useRef<number | null>(null);
   const startIsoRef = useRef<string | null>(null);
   const phaseRef = useRef<CapturePhase>('acquiring');
@@ -109,10 +128,15 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   // it out of the effect deps so the detection loop is never torn down mid-session.
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
+  const onSelfiesRef = useRef(onSelfies);
+  onSelfiesRef.current = onSelfies;
 
-  const [remainingMs, setRemainingMs] = useState(duration * 1000);
+  const effectiveDuration = mode === 'confirm' ? 5 : duration;
+
+  const [remainingMs, setRemainingMs] = useState(effectiveDuration * 1000);
   const [liveSignals, setLiveSignals] = useState<Partial<Record<SignalKind, LiveSignal>>>({});
   const [framingState, setFramingState] = useState<'lost' | 'unsteady' | 'stable'>('lost');
+  const [ovalHint, setOvalHint] = useState<string>('Position your face in the circle');
   const [prompt, setPrompt] = useState<PromptState | null>(null);
   const [debugInfo, setDebugInfo] = useState<string>('');
   const [landmarkerError, setLandmarkerError] = useState<string | null>(null);
@@ -122,6 +146,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
   const [cameraBlack, setCameraBlack] = useState(false);
   const [capturePhase, setCapturePhase] = useState<CapturePhase>('acquiring');
   const [getReadyLeft, setGetReadyLeft] = useState(0);
+  const [showDetails, setShowDetails] = useState(false);
 
   const cameraBlackRef = useRef(false);
 
@@ -185,12 +210,16 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
     const overlay = overlayRef.current!;
     const ctx = overlay.getContext('2d')!;
     let raf = 0;
-    const runtime = createSessionRuntime(duration, performance.now());
+    const runtime = createSessionRuntime(effectiveDuration, performance.now());
     let detector: FaceLandmarkerLike | null = null;
     let lastVideoTime = -1;
     let lastSignalEmit = 0;
     let lastRoiDrawMs = 0;
     let lastPromptKey: string | null = null;
+    selfiesRef.current = [];
+    if (!selfieCanvasRef.current) {
+      selfieCanvasRef.current = document.createElement('canvas');
+    }
 
     function resizeCanvas() {
       const v = videoRef.current!;
@@ -218,9 +247,10 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
         return;
       }
       const r = runtime.finalize();
+      onSelfiesRef.current?.(selfiesRef.current.slice(0, 4));
       onCompleteRef.current({
         sessionId,
-        durationS: duration,
+        durationS: effectiveDuration as Duration,
         startedAtIso: startIsoRef.current,
         endedAtIso: new Date().toISOString(),
         score: r.score,
@@ -270,7 +300,7 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
         }
 
         if (phaseRef.current === 'running' && startMsRef.current !== null) {
-          const left = Math.max(0, startMsRef.current + duration * 1000 - now);
+          const left = Math.max(0, startMsRef.current + effectiveDuration * 1000 - now);
           setRemainingMs(left);
           if (left <= 0) finish();
         }
@@ -355,7 +385,6 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
 
       ctx.clearRect(0, 0, overlay.width, overlay.height);
       const landmarks = result.faceLandmarks?.[0] ?? [];
-      if (landmarks.length > 0) drawLandmarks(ctx, landmarks, true);
 
       const out = runtime.tick({
         landmarks,
@@ -376,18 +405,42 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
         lastRoiDrawMs = nowMs;
       }
 
-      // Start the countdown only once the face is actually inside the oval.
-      // The 0.04 area threshold is deliberately low — anyone with a face
-      // visible enough to draw landmarks should also have enough area to
-      // start the timer. This means the user doesn't lose seconds waiting
-      // for MediaPipe to warm up.
-      // Acquisition accepts the face the moment MediaPipe reports any
-      // landmark. The oval guide and the framing status below still turn
-      // teal when the face is well-framed, as a visual hint for the user, but
-      // they no longer gate progress: a face that is detected but small or
-      // off-centre still produces usable liveness signals, while the
-      // threshold-based gate was rejecting genuine users.
-      const faceUsable = out.faceDetected;
+      // Soft in-oval gate: countdown starts only when the face is inside the
+      // guide oval at a usable size. Tolerances are generous.
+      const oval = faceInOval(out.bbox, DEFAULT_OVAL);
+      const faceUsable = out.faceDetected && oval.inside;
+      const hintText =
+        oval.hint === 'ready'
+          ? mode === 'confirm'
+            ? 'Face ready. Hold still.'
+            : 'Face ready. Follow the prompts'
+          : oval.hint === 'move_closer'
+            ? 'Move closer'
+            : oval.hint === 'move_back'
+              ? 'Move back a little'
+              : oval.hint === 'center'
+                ? 'Center your face'
+                : 'Position your face in the circle';
+      setOvalHint(hintText);
+
+      // Collect up to 4 frontal selfie crops during the measured session.
+      if (
+        phaseRef.current === 'running' &&
+        out.selfie.keep &&
+        selfiesRef.current.length < 4 &&
+        out.faceDetected
+      ) {
+        try {
+          const dataUrl = cropNormalizedBox(v, v.videoWidth, v.videoHeight, out.bbox, 224);
+          selfiesRef.current.push({
+            dataUrl,
+            atMs: nowMs - (startMsRef.current ?? nowMs),
+            yawDeg: out.yawDeg,
+          });
+        } catch {
+          /* crop can fail if the video has no frame yet */
+        }
+      }
       if (phaseRef.current === 'getready') {
         // "Stay still" is only meaningful if we actually enforce staying still:
         // if the face drifts out, send them back to framing and restart.
@@ -428,7 +481,9 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
           finish('fail', 'no_face_acquired');
         }
       }
-      setFramingState(out.framingStatus);
+      setFramingState(
+        !out.faceDetected ? 'lost' : oval.inside ? 'stable' : 'unsteady',
+      );
       setDebugInfo(
         out.faceDetected
           ? `face ${(out.frameAreaPct * 100).toFixed(1)}% of frame`
@@ -478,26 +533,44 @@ export function CaptureView({ stream, duration, sessionId, onComplete, onAbort }
       clearTimer();
       video.removeEventListener('loadedmetadata', resizeCanvas);
     };
-  }, [stream, duration, sessionId]);
+  }, [stream, effectiveDuration, sessionId, mode]);
 
-  const bannerContent = computeBannerContent(capturePhase, getReadyLeft, prompt);
+  const bannerContent = computeBannerContent(
+    capturePhase,
+    getReadyLeft,
+    prompt,
+    ovalHint,
+    mode,
+  );
 
   const blocking = landmarkerError || cameraLost || acquireExpired || cameraBlack;
 
   return (
-    <div className="video-card">
+    <div className="video-card face-frame-card">
       <video ref={videoRef} autoPlay playsInline muted />
       <canvas ref={overlayRef} className="overlay" />
-      <div className={`face-guide ${framingState}`} aria-hidden="true" />
+      <div className="face-mask" aria-hidden="true" />
+      <div className={`face-guide solid ${framingState}`} aria-hidden="true" />
       <InstructionBanner content={bannerContent} />
       <div className="hud-row">
         <div className="hud-left">
           <span className={`phase-chip ${capturePhase}`}>{PHASE_LABEL[capturePhase]}</span>
           <div className="timer">
-            {capturePhase === 'running' ? `${(remainingMs / 1000).toFixed(1)}s` : `${duration}s`}
+            {capturePhase === 'running'
+              ? `${(remainingMs / 1000).toFixed(1)}s`
+              : `${effectiveDuration}s`}
           </div>
         </div>
-        <SignalHUD signals={liveSignals} />
+        {compact ? (
+          <button
+            type="button"
+            className="ghost details-toggle"
+            onClick={() => setShowDetails((v) => !v)}
+          >
+            {showDetails ? 'Hide details' : 'Details'}
+          </button>
+        ) : null}
+        {(!compact || showDetails) && <SignalHUD signals={liveSignals} />}
       </div>
       {paused && !blocking && (
         <div className="capture-paused" role="status">Paused while the tab is hidden</div>
@@ -537,9 +610,11 @@ function computeBannerContent(
   phase: CapturePhase,
   getReadyLeftMs: number,
   prompt: PromptState | null,
+  ovalHint: string,
+  mode: 'liveness' | 'confirm',
 ): { prompt: string; hint: string; urgent: boolean } {
   // An active challenge always wins: it is the thing the user must do next.
-  if (phase === 'running' && prompt) {
+  if (phase === 'running' && prompt && mode === 'liveness') {
     return {
       prompt: prompt.text,
       hint: `Challenge ${prompt.index} of ${prompt.total}`,
@@ -558,15 +633,26 @@ function computeBannerContent(
 
   if (phase === 'acquiring') {
     return {
-      prompt: 'Position your face in the circle',
-      hint: 'The session starts once your face is framed.',
+      prompt: ovalHint,
+      hint:
+        mode === 'confirm'
+          ? 'We will match this face to your earlier selfie.'
+          : 'The session starts once your face is framed.',
       urgent: false,
+    };
+  }
+
+  if (mode === 'confirm') {
+    return {
+      prompt: 'Blink once to confirm',
+      hint: 'Keep your face inside the circle.',
+      urgent: true,
     };
   }
 
   // Running, but between challenges.
   return {
-    prompt: 'Keep following the prompts',
+    prompt: ovalHint || 'Keep following the prompts',
     hint: 'Watch the screen for the next instruction.',
     urgent: false,
   };

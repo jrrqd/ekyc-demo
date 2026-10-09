@@ -1,17 +1,22 @@
-# AGENTS.md — Liveness Demo
+# AGENTS.md — eKYC Demo
 
-A browser-side liveness detection demo. All inference runs in the visitor's browser via MediaPipe FaceLandmarker (Apache-2.0). A FastAPI backend stores session results in SQLite. A Docker Compose bundle with Caddy deploys everything to a VPS, and a `vercel.json` deploys the static frontend to Vercel.
+Mobile-first eKYC journey demo built on the earlier browser-side liveness stack.
+ID OCR goes through a MiniMax Token Plan proxy on the backend. Face matching and
+liveness run in the browser (MediaPipe + onnxruntime-web MobileFaceNet). Every
+completed eKYC session becomes a human-review case.
 
-> **This is a demo, not a KYC product.** Liveness only — no face matching, no identity verification, no biometric enrollment. No images leave the browser.
+> **This is a demo, not a regulated KYC product.** Face model weights are research/demo
+> only. The ID image is sent to MiniMax for OCR. Case images are stored on the VPS
+> for up to 7 days for human review and can be deleted at any time.
 
 ---
 
 ## Quick orientation
 
 ```
-liveness-demo/
-├── frontend/         React 19 + TS + Vite SPA. All liveness inference here.
-├── backend/          FastAPI + SQLite. Receives session results, exposes results API.
+ekyc-demo/
+├── frontend/         React 19 + TS + Vite SPA. Liveness, face match, journey UI.
+├── backend/          FastAPI + SQLite + case media. OCR proxy + review console API.
 ├── infra/            Unused. Docker+Caddy files kept as a reference only.
 ├── vercel.json       Vercel config: build the SPA and serve dist/.
 ├── README.md         User-facing README.
@@ -27,27 +32,47 @@ co-tenant app.
 
 ## Architecture
 
-### Why client-side inference
-Unit economics: the VPS only serves a ~2MB JS bundle and stores ~1KB of JSON per session. A $5 VPS handles thousands of sessions/day with zero GPU. No model is queried at runtime, no per-session inference cost.
+### Hybrid inference
+- **OCR**: `POST /api/ocr` → MiniMax `POST {MINIMAX_API_HOST}/v1/coding_plan/vlm` with a
+  data-URL image. Key never reaches the browser. Stdlib `urllib` (no httpx needed on the VPS).
+- **Face match**: onnxruntime-web + `face_recognizer.onnx` (immich buffalo_s MobileFaceNet)
+  in the browser. Align to 112×112 from MediaPipe landmarks; cosine similarity.
+- **Liveness**: existing MediaPipe pipeline, unchanged in spirit. Selfie crops are taken
+  during the measured session for matching and review.
+- **Human review**: every eKYC case creates two tasks (liveness + card matching). The
+  automated decision is advisory. Final status is set by a reviewer.
 
 ### Data flow
 ```
-camera ──► browser ──► MediaPipe FaceLandmarker (in-browser, WASM)
-                       ├─ 478 landmarks + 52 blendshapes + 4×4 transformation matrix
-                       ├─ Active signal modules (blink, mouth, head, gaze)
-                       ├─ PAD heuristics (texture, spectrum, hue, rigid, specular)
-                       ├─ Challenge-response loop (randomised prompts)
-                       └─ composite score + verdict
-                            │
-                            └─► POST /api/sessions ──► SQLite row
-                                                       └─► GET /s/{sessionId} (results page)
+ID photo ──► POST /api/ocr ──► MiniMax VLM ──► editable fields
+ID photo ──► IMAGE landmarker + embedder (browser) ──► card embedding
+selfie  ──► VIDEO landmarker + liveness + embedder ──► match score
+                 │
+                 └─► POST /api/cases (images + masked fields)
+                        ├─ review_tasks: liveness, card_match
+                        └─ visitor link /case/<token>
 ```
 
-### Verdicts
+### Liveness verdicts (unchanged)
 - `genuine` — all required signals passed AND PAD is clear.
 - `review` — all required signals passed, exactly one PAD category fired.
 - `spoof` — all required signals passed, two or more PAD categories fired.
 - `fail` — at least one required signal or challenge failed.
+
+### eKYC automated recommendation
+- `approved` — document, match, liveness, and confirm all pass.
+- `review` — borderline match, liveness review, edited fields, or OCR warnings.
+- `rejected` — any hard failure.
+
+### Env vars (backend)
+- `MINIMAX_API_KEY`, `MINIMAX_API_HOST` (default `https://api.minimax.io`)
+- `OCR_RATE_PER_MIN`, `CASE_RATE_PER_MIN`, `LOGIN_RATE_PER_MIN`
+- `REVIEWER_PASSCODE`, `REVIEW_SECRET`
+- `LIVENESS_MEDIA_DIR` (default `backend/data/media`), `MEDIA_RETENTION_DAYS` (7)
+- Existing: `LIVENESS_DB`, `LIVENESS_DIST`, `LIVENESS_BASE`, `LIVENESS_SECURITY_HEADERS`
+
+Local `.env` is loaded by `app/env.py` without overwriting already-set values.
+Production uses `EnvironmentFile=/etc/liveness.env` on the systemd unit.
 
 ---
 
@@ -104,7 +129,7 @@ frontend/src/
 - **PAD spectrum uses a radix-2 FFT.** `pad/pad.ts` computes the row magnitude spectrum with an O(N log N) Cooley-Tukey transform, with the naive DFT retained only as a fallback for non-power-of-two lengths. `spectrumRatio` forces `cols` to 64 or 128 so the fast path always hits.
 - **Single CSS file** (`styles.css`). Use CSS variables for theme. No CSS-in-JS, no Tailwind, no preprocessor.
 - **No emojis, no decorative comments**. Keep code style minimal.
-- **Design language: dark tech, single accent, restrained motion.** The page uses a zinc-950 family background, one teal accent (`--accent: #5eead4`), and a single shape scale (radii 6/10/14/pill). Accent color is locked across the page: same teal on CTAs, chip dots, score, oval guide, and data pills. Status colors are pulled from the same accent + a desaturated warn + fail. Do not introduce new colors or shape systems without re-running the design audit.
+- **Design language: light fintech, single accent, mobile-first.** Near-white surface (`--bg-base: #f4f7f7`), white cards, slate ink, one teal accent (`--accent: #0d9488`), radii 8/12/16/24. Phone-width shell (max ~440px) for the journey; reviewer console is desktop-first. Masked face frame (video visible only inside a solid oval). Prefer soft elevation over dark glass.
 - **Anti-slop rules** (from the taste-skill brief): no em-dashes (`-`) in any user-visible string; no section-number eyebrows; no "Quietly in use at" / "Field notes" / locale strips; no scroll cues; one CTA per intent; one theme throughout; `prefers-reduced-motion` honored for any animation; corner-bracket marks and dot status indicators carry real semantic state. The full pre-flight checklist is in the source comment of `styles.css` (Section 14 of the design-taste-frontend skill).
 
 ### Things to know before editing
@@ -293,8 +318,8 @@ Open http://localhost:5173/liveness/ (the Vite `base`). The `predev` hook downlo
 
 ### Tests
 ```bash
-cd frontend && npx vitest run      # 47 tests across blink, headPose, gaze, challenge, framing, timeline, beginSession, routing
-cd backend  && python -m pytest    # 18 tests: CRUD, validation, traversal, cache, headers, migration
+cd frontend && npx vitest run      # 70 tests (signals, framing/oval, ekyc docs/decision, face match/align, routing)
+cd backend  && python -m pytest    # 34 tests: sessions, OCR mock, cases/review, auth, media, migration
 ```
 
 ### Production build
@@ -330,23 +355,27 @@ cd frontend && npm ci && npm run build
 rsync -az --delete frontend/dist/ radr-vps:/var/www/liveness/public.staging/
 ssh radr-vps 'cd /var/www/liveness && rm -rf public.prev && mv public public.prev && mv public.staging public'
 
-# 3. Ship the backend
-rsync -az --exclude='__pycache__' --exclude='*.db' backend/app/ radr-vps:/var/www/liveness/app/
+# 3. Ship the backend package (all app/ modules)
+rsync -az --exclude='__pycache__' --exclude='*.db' --exclude='.env' backend/app/ radr-vps:/var/www/liveness/app/
 
-# 4. Restart
-ssh radr-vps 'sudo systemctl restart liveness.service'
+# 4. Secrets (once): /etc/liveness.env with MINIMAX_*, REVIEWER_*, LIVENESS_MEDIA_DIR
+#    and EnvironmentFile=/etc/liveness.env on the systemd unit. Media dir owned by ubuntu.
 
-# 5. Verify: exactly ONE CSP header, or MediaPipe fails to compile its wasm
+# 5. Restart
+ssh radr-vps 'sudo systemctl daemon-reload && sudo systemctl restart liveness.service'
+
+# 6. Verify: exactly ONE CSP header, or MediaPipe fails to compile its wasm
 curl -sI https://radr.nxtdev.xyz/liveness/ | grep -ci content-security-policy   # must be 1
 ```
 
 Notes:
 - `LIVENESS_DIST=/var/www/liveness/public`, `LIVENESS_DB=/var/www/liveness/data/liveness.db`,
   set in the unit file.
-- The unit runs `/usr/bin/python3` directly. The `.venv/` in the app directory has a
-  broken shebang and is unused.
-- **The wasm is cached immutably for a year** under stable filenames. If a MediaPipe
-  version ever changes, browsers will not re-fetch it — version the path or bust the cache.
+- The unit runs `/usr/bin/python3` directly. OCR uses stdlib urllib; no extra pip packages
+  are required on the VPS. The `.venv/` in the app directory has a broken shebang and is unused.
+- Case media: `/var/www/liveness/data/media` (outside `public/`). Prefer excluding it from backups.
+- **The wasm is cached immutably for a year** under stable filenames. If a MediaPipe or ORT
+  version changes, version the path or bust the cache.
 - Backups: `~/backups/liveness/<timestamp>/` on the VPS.
 
 ### Vercel deploy (frontend only)
@@ -361,7 +390,7 @@ On Vercel, **no backend is deployed** — `/api/sessions` POSTs will fail. The f
 
 ## Known limits (also in README)
 
-- **Desktop Chrome/Edge/Firefox only.** Multi-camera picker is intentionally not supported on iOS Safari.
+- **Mobile browsers are in scope for the eKYC journey**; the multi-camera picker remains desktop-oriented.
 - **Heuristic PAD**, not a trained anti-spoofing model. Catches flat printouts and naive screen replay; high-quality masks or angled displays may pass.
 - **Hover-only tooltips.** No touch support (intentional — desktop-first scope).
 - **Demo-grade thresholds.** Calibrate against your actual cameras and users. The fixtures in `src/signals/__tests__/` exist so threshold tuning is measurable rather than guesswork.
@@ -405,12 +434,12 @@ and re-check any number you quote from this file against the code.
 ```bash
 cd frontend
 npx tsc -b --noEmit          # 0 errors required (strict + noUnusedLocals)
-npx vitest run               # 47 tests
-npx vite build               # dist/assets/*.js + dist/liveness/wasm/
+npx vitest run               # 70 tests
+npx vite build               # dist/assets/*.js + dist/liveness/wasm/ (MediaPipe + ORT + face model)
 
 cd ../backend
 . .venv/bin/activate
-python -m pytest tests -q    # 18 tests
+python -m pytest tests -q    # 34 tests
 ```
 
 Spot-checks that catch the mistakes this codebase is prone to:

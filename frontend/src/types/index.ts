@@ -34,6 +34,33 @@ export interface ChallengeRecord {
   satisfied: boolean;
 }
 
+export type DocType = 'ktp' | 'philsys';
+
+export type EkycDecision = 'approved' | 'review' | 'rejected';
+
+export type CaseStatus = 'pending_review' | 'verified' | 'rejected' | 'deleted';
+
+export type MatchBand = 'accept' | 'review' | 'reject';
+
+export interface MatchResult {
+  score: number;
+  band: MatchBand;
+  thresholdAccept: number;
+  thresholdReview: number;
+}
+
+export interface DocumentFields {
+  [key: string]: string | null | undefined;
+}
+
+export interface DocumentResult {
+  docType: DocType;
+  fields: DocumentFields;
+  warnings: string[];
+  edited: boolean;
+  quality?: { blur: number; glare: number; ok: boolean };
+}
+
 export interface SessionResultPayload {
   sessionId: string;
   durationS: Duration;
@@ -45,6 +72,11 @@ export interface SessionResultPayload {
   pad: PadFinding[];
   challenges: ChallengeRecord[];
   provenance: Record<string, Provenance>;
+  flow?: 'liveness' | 'ekyc';
+  docType?: DocType;
+  matchScore?: number;
+  decision?: EkycDecision;
+  document?: DocumentFields;
 }
 
 export interface Provenance {
@@ -74,4 +106,61 @@ export interface SessionState {
   score?: number;
   verdict?: Verdict;
   errorMessage?: string;
+}
+
+export interface SelfieCrop {
+  dataUrl: string;
+  atMs: number;
+  yawDeg: number;
+}
+
+export interface ReviewTask {
+  taskId: string;
+  caseId: string;
+  kind: 'liveness' | 'card_match';
+  status: 'pending' | 'approved' | 'rejected';
+  decidedAt?: number | null;
+  decidedBy?: string | null;
+  reason?: string | null;
+}
+
+export interface CaseRecord {
+  caseId: string;
+  createdAt: number;
+  status: CaseStatus;
+  docType?: DocType | null;
+  automatedDecision?: EkycDecision | null;
+  matchScore?: number | null;
+  livenessVerdict?: Verdict | null;
+  livenessScore?: number | null;
+  document?: DocumentFields | null;
+  signals?: Record<string, SignalResult> | null;
+  pad?: PadFinding[] | null;
+  challenges?: ChallengeRecord[] | null;
+  media: string[];
+  mediaDeleted: boolean;
+  tasks?: ReviewTask[];
+  audit?: AuditEntry[];
+}
+
+export interface AuditEntry {
+  id: number;
+  caseId?: string | null;
+  taskId?: string | null;
+  actor: string;
+  action: string;
+  detail?: string | null;
+  createdAt: number;
+}
+
+export interface QueueItem {
+  caseId: string;
+  taskId: string;
+  taskKind: 'liveness' | 'card_match';
+  taskStatus: string;
+  caseStatus: CaseStatus;
+  createdAt: number;
+  docType?: string | null;
+  automatedDecision?: string | null;
+  maskedName?: string | null;
 }

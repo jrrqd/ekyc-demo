@@ -34,10 +34,31 @@ export function apiSessionUrl(sessionId: string): string {
  * which reads as a broken page. Callers validate with `isValidSessionId`.
  */
 export function sessionIdFromPath(pathname: string): string | null {
-  const marker = '/s/';
+  return segmentFromPath(pathname, '/s/');
+}
+
+/** Visitor case page: `<base>/case/<token>`. */
+export function caseTokenFromPath(pathname: string): string | null {
+  return segmentFromPath(pathname, '/case/');
+}
+
+/** True when the path is the reviewer console (`<base>/review` or deeper). */
+export function isReviewPath(pathname: string): boolean {
+  const base = BASE.replace(/\/$/, '');
+  return (
+    pathname === `${base}/review` ||
+    pathname.startsWith(`${base}/review/`) ||
+    pathname === '/review' ||
+    pathname.startsWith('/review/')
+  );
+}
+
+function segmentFromPath(pathname: string, marker: string): string | null {
   const at = pathname.indexOf(marker);
   if (at === -1) return null;
   const id = pathname.slice(at + marker.length).replace(/^\/+|\/+$/g, '');
+  // Reject further path segments so /case/foo/bar is not treated as a token.
+  if (id.includes('/')) return id.split('/')[0] || null;
   return id.length > 0 ? id : null;
 }
 

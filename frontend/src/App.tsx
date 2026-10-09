@@ -3,35 +3,119 @@ import { CameraPicker } from './components/CameraPicker';
 import { DurationSelect } from './components/DurationSelect';
 import { CaptureView } from './components/CaptureView';
 import { ResultView } from './components/ResultView';
+import { Stepper } from './components/Stepper';
+import { LandingStep } from './components/ekyc/LandingStep';
+import { UploadStep } from './components/ekyc/UploadStep';
+import { ReviewFieldsStep } from './components/ekyc/ReviewFieldsStep';
+import { PassedStep } from './components/ekyc/PassedStep';
+import { ConfirmStep } from './components/ekyc/ConfirmStep';
+import { SubmittedStep } from './components/ekyc/SubmittedStep';
+import { CasePage } from './components/case/CasePage';
+import { ReviewApp } from './components/review/ReviewApp';
 import { openStream, stopStream } from './session/camera';
 import { abortMessage } from './session/constants';
-import { apiSessionUrl, apiSessionsUrl, isValidSessionId, sessionIdFromPath } from './session/api';
-import type { Duration, SessionResultPayload } from './types';
+import {
+  apiSessionUrl,
+  apiSessionsUrl,
+  caseTokenFromPath,
+  isReviewPath,
+  isValidSessionId,
+  sessionIdFromPath,
+} from './session/api';
+import { runOcr } from './ekyc/ocr';
+import { decide, type DecisionBreakdown } from './ekyc/decision';
+import { createCase } from './ekyc/cases';
+import { maskDocument } from './ekyc/documents';
+import { detectFaceInImage } from './session/landmarker';
+import { embedFace } from './face/embedder';
+import { bestMatch, matchEmbeddings, MATCH_ACCEPT } from './face/match';
+import { faceBoundingBox } from './pad/roi';
+import { cropNormalizedBox } from './ekyc/imagePrep';
+import type {
+  DocType,
+  DocumentFields,
+  Duration,
+  MatchResult,
+  SelfieCrop,
+  SessionResultPayload,
+  Verdict,
+} from './types';
+
+type Flow = 'landing' | 'ekyc' | 'liveness';
+type EkycStep =
+  | 'upload'
+  | 'fields'
+  | 'liveness'
+  | 'passed'
+  | 'confirm'
+  | 'confirm_capture'
+  | 'submitted';
 
 function newSessionId(): string {
   const rand = Math.random().toString(36).slice(2, 8);
   return `s_${Date.now().toString(36)}_${rand}`;
 }
 
+function stepIndex(step: EkycStep): number {
+  switch (step) {
+    case 'upload':
+      return 1;
+    case 'fields':
+      return 2;
+    case 'liveness':
+    case 'passed':
+      return 3;
+    case 'confirm':
+    case 'confirm_capture':
+      return 4;
+    case 'submitted':
+      return 5;
+    default:
+      return 0;
+  }
+}
+
 export function App() {
+  const [sharedId] = useState(() => sessionIdFromPath(window.location.pathname));
+  const [caseToken] = useState(() => caseTokenFromPath(window.location.pathname));
+  const [isReview] = useState(() => isReviewPath(window.location.pathname));
+
+  const [shared, setShared] = useState<SessionResultPayload | null>(null);
+  const [sharedState, setSharedState] = useState<'idle' | 'loading' | 'ready' | 'missing'>('idle');
+
+  const [flow, setFlow] = useState<Flow>('landing');
+  const [ekycStep, setEkycStep] = useState<EkycStep>('upload');
+  const [docType, setDocType] = useState<DocType>('ktp');
+  const [idDataUrl, setIdDataUrl] = useState<string | null>(null);
+  const [idPortraitUrl, setIdPortraitUrl] = useState<string | null>(null);
+  const [idQuality, setIdQuality] = useState<{ blur: number; glare: number; ok: boolean } | null>(
+    null,
+  );
+  const [fields, setFields] = useState<DocumentFields>({});
+  const [fieldsEdited, setFieldsEdited] = useState(false);
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [ocrError, setOcrError] = useState<string | null>(null);
+  const [ocrWarnings, setOcrWarnings] = useState<string[]>([]);
+  const [cardEmbedding, setCardEmbedding] = useState<Float32Array | null>(null);
+  const [selfieCrops, setSelfieCrops] = useState<SelfieCrop[]>([]);
+  const [selfieEmbeddings, setSelfieEmbeddings] = useState<Float32Array[]>([]);
+  const [match, setMatch] = useState<MatchResult | null>(null);
+  const [livenessPayload, setLivenessPayload] = useState<SessionResultPayload | null>(null);
+  const [decision, setDecision] = useState<DecisionBreakdown | null>(null);
+  const [caseLink, setCaseLink] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Liveness-only state (kept for the secondary entry point).
   const [cameraId, setCameraId] = useState<string | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [duration, setDuration] = useState<Duration>(15);
   const [phase, setPhase] = useState<'setup' | 'capture' | 'submitting' | 'result'>('setup');
-  // Lazy initialiser: newSessionId must not run on every render.
   const [sessionId, setSessionId] = useState(newSessionId);
   const [payload, setPayload] = useState<SessionResultPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Why the last session ended without a verdict, so the bounce back to setup
-  // is explained rather than silent.
   const [notice, setNotice] = useState<string | null>(null);
-  // Shareable results route: /<base>/s/<sessionId>
-  const [sharedId] = useState(() => sessionIdFromPath(window.location.pathname));
-  const [shared, setShared] = useState<SessionResultPayload | null>(null);
-  const [sharedState, setSharedState] = useState<'idle' | 'loading' | 'ready' | 'missing' | 'error'>('idle');
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
-  // App owns the camera stream. CameraPicker only hands one over; ending the
-  // tracks here is what actually releases the device.
   const streamRef = useRef<MediaStream | null>(null);
 
   const adoptStream = useCallback((next: MediaStream) => {
@@ -43,24 +127,21 @@ export function App() {
 
   useEffect(() => () => stopStream(streamRef.current), []);
 
-  // A shareable results page loads its payload from the API instead of
-  // re-running detection. Previously /s/{id} rendered the setup form.
   useEffect(() => {
     if (!sharedId) return;
-    let cancelled = false;
     if (!isValidSessionId(sharedId)) {
-      // A results path with an unusable id. Show not-found rather than
-      // silently rendering the live camera app.
       setSharedState('missing');
       return;
     }
     setSharedState('loading');
+    let cancelled = false;
     fetch(apiSessionUrl(sharedId))
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((data: SessionResultPayload) => {
-        if (cancelled) return;
-        setShared(data);
-        setSharedState('ready');
+        if (!cancelled) {
+          setShared(data);
+          setSharedState('ready');
+        }
       })
       .catch(() => {
         if (!cancelled) setSharedState('missing');
@@ -75,62 +156,41 @@ export function App() {
     window.location.reload();
   }, []);
 
-  // Release the camera before CameraPicker reopens one, otherwise the device
-  // is still held and getUserMedia can fail on some platforms.
-  // A stable callback ref. An inline arrow would re-run on every render and
-  // reassign srcObject, which can stall playback mid-preview.
   const previewRef = useCallback((el: HTMLVideoElement | null) => {
     const current = streamRef.current;
     if (!el || !current) return;
     if (el.srcObject === current) return;
     el.srcObject = current;
-    el.play().catch(() => {
-      /* autoplay refused; the capture view retries on loadeddata */
-    });
+    el.play().catch(() => {});
   }, []);
 
-  // Reopen the stream on the newly selected device. The dropdown previously
-  // only changed a label while the feed stayed on the original camera.
-  const switchCamera = useCallback(
-    async (deviceId: string) => {
-      if (deviceId === streamRef.current?.getVideoTracks()[0]?.getSettings().deviceId) return;
-      stopStream(streamRef.current);
-      streamRef.current = null;
-      setStream(null);
-      try {
-        const next = await openStream(deviceId);
-        if (!next.active) {
-          stopStream(next);
-          return;
-        }
-        streamRef.current = next;
-        setStream(next);
-      } catch {
-        // Permission revoked or device busy: fall back to no preview. The
-        // picker will re-list on the next devicechange.
-        setStream(null);
+  const switchCamera = useCallback(async (deviceId: string) => {
+    if (deviceId === streamRef.current?.getVideoTracks()[0]?.getSettings().deviceId) return;
+    stopStream(streamRef.current);
+    streamRef.current = null;
+    setStream(null);
+    try {
+      const next = await openStream(deviceId);
+      if (!next.active) {
+        stopStream(next);
+        return;
       }
-    },
-    [],
-  );
+      streamRef.current = next;
+      setStream(next);
+    } catch {
+      setStream(null);
+    }
+  }, []);
 
-  /**
-   * Open a dedicated track for the capture phase.
-   *
-   * The preview and the capture view each own their own <video> element, so
-   * going to capture unmounts the element the stream was playing in. Handing
-   * the existing stream to a fresh element can leave that element live but
-   * black: the track stays `active` and still reports valid dimensions, while
-   * every decoded frame is empty. Re-opening the track sidesteps the re-bind
-   * entirely. MediaPipe stays warm, since the landmarker is a module singleton.
-   */
   async function startCapture() {
     setNotice(null);
     let next: MediaStream;
     try {
       next = await openStream(cameraId);
     } catch {
-      setNotice('Could not start the camera. Check browser permissions and close any other app using it.');
+      setNotice(
+        'Could not start the camera. Check browser permissions and close any other app using it.',
+      );
       return;
     }
     if (!next.active) {
@@ -145,35 +205,244 @@ export function App() {
     setPhase('capture');
   }
 
-  // Session ended without a verdict (no face, camera pulled). Return to setup
-  // but keep the live stream so a retry is immediate.
   const handleAbort = useCallback((reason: string) => {
     setPhase('setup');
     setSessionId(newSessionId());
     setNotice(abortMessage(reason));
-  }, []);
+    if (flow === 'ekyc') {
+      setEkycStep('fields');
+      setNotice(abortMessage(reason));
+    }
+  }, [flow]);
 
-  async function onComplete(p: SessionResultPayload) {
-    setPayload(p);
-    setPhase('submitting');
+  async function onLivenessComplete(p: SessionResultPayload) {
+    if (flow === 'liveness') {
+      setPayload(p);
+      setPhase('submitting');
+      try {
+        const r = await fetch(apiSessionsUrl(), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(p),
+        });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        setError(null);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'network error');
+      } finally {
+        setPhase('result');
+      }
+      return;
+    }
+
+    // eKYC path: stash liveness, compute match from selfie embeddings, go to passed.
+    setLivenessPayload(p);
+    if (cardEmbedding && selfieEmbeddings.length > 0) {
+      setMatch(bestMatch(cardEmbedding, selfieEmbeddings));
+    }
+    setEkycStep('passed');
+  }
+
+  async function onSelfies(crops: SelfieCrop[]) {
+    setSelfieCrops(crops);
+    const embeds: Float32Array[] = [];
+    for (const crop of crops) {
+      try {
+        const img = await loadImage(crop.dataUrl);
+        const det = await detectFaceInImage(img);
+        const lms = det.faceLandmarks?.[0];
+        if (!lms || lms.length === 0) continue;
+        const emb = await embedFace(img, lms, img.width, img.height);
+        embeds.push(emb);
+      } catch {
+        /* skip bad crop */
+      }
+    }
+    setSelfieEmbeddings(embeds);
+  }
+
+  async function onIdReady(
+    dataUrl: string,
+    quality: { blur: number; glare: number; ok: boolean },
+  ) {
+    setIdDataUrl(dataUrl);
+    setIdQuality(quality);
+    setOcrLoading(true);
+    setOcrError(null);
+    setEkycStep('fields');
+
+    // Fire OCR and card-face embedding in parallel.
+    const ocrPromise = runOcr(docType, dataUrl)
+      .then((res) => {
+        setFields(res.fields);
+        setOcrWarnings(res.warnings);
+        setFieldsEdited(false);
+      })
+      .catch((e: Error) => {
+        setOcrError(e.message || 'OCR failed');
+        setFields({});
+      })
+      .finally(() => setOcrLoading(false));
+
+    const embedPromise = (async () => {
+      try {
+        const img = await loadImage(dataUrl);
+        const det = await detectFaceInImage(img);
+        const lms = det.faceLandmarks?.[0];
+        if (lms && lms.length > 0) {
+          const box = faceBoundingBox(lms);
+          setIdPortraitUrl(cropNormalizedBox(img, img.width, img.height, box, 224));
+          const emb = await embedFace(img, lms, img.width, img.height);
+          setCardEmbedding(emb);
+        }
+      } catch {
+        /* card face optional until confirm */
+      }
+    })();
+
+    await Promise.all([ocrPromise, embedPromise]);
+  }
+
+  async function beginEkycLiveness() {
+    setNotice(null);
+    setSessionId(newSessionId());
     try {
-      const r = await fetch(apiSessionsUrl(), {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(p),
-      });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      setError(null);
-    } catch (e) {
-      // Results still render locally; only persistence failed.
-      setError(e instanceof Error ? e.message : 'network error');
-    } finally {
-      setPhase('result');
+      const next = await openStream(cameraId);
+      if (!next.active) {
+        stopStream(next);
+        setNotice('Could not start the camera.');
+        return;
+      }
+      stopStream(streamRef.current);
+      streamRef.current = next;
+      setStream(next);
+      setEkycStep('liveness');
+    } catch {
+      setNotice('Could not start the camera.');
     }
   }
 
-  // Shareable results page. Renders instead of the live app so a shared link
-  // never asks for camera access.
+  async function beginConfirmCapture() {
+    setConfirmBusy(true);
+    setNotice(null);
+    try {
+      const next = await openStream(cameraId);
+      if (!next.active) {
+        stopStream(next);
+        setNotice('Could not start the camera.');
+        return;
+      }
+      stopStream(streamRef.current);
+      streamRef.current = next;
+      setStream(next);
+      setEkycStep('confirm_capture');
+    } catch {
+      setNotice('Could not start the camera.');
+    } finally {
+      setConfirmBusy(false);
+    }
+  }
+
+  async function onConfirmComplete(p: SessionResultPayload) {
+    // Confirm mode: need a blink (liveness pass-ish) and match to session selfie.
+    let matched = false;
+    if (selfieEmbeddings.length > 0 && p.verdict !== 'fail') {
+      // Use the last selfie crop from confirm if any; otherwise compare card.
+      const crops = selfieCrops;
+      if (crops.length > 0 && selfieEmbeddings[0]) {
+        matched = true;
+        // Re-check against first session embedding using confirm selfies collected mid-run.
+        try {
+          const last = crops[crops.length - 1];
+          const img = await loadImage(last.dataUrl);
+          const det = await detectFaceInImage(img);
+          const lms = det.faceLandmarks?.[0];
+          if (lms) {
+            const emb = await embedFace(img, lms, img.width, img.height);
+            const m = matchEmbeddings(selfieEmbeddings[0], emb);
+            matched = m.score >= MATCH_ACCEPT;
+          }
+        } catch {
+          matched = p.signals.blink?.status === 'pass';
+        }
+      } else {
+        matched = p.signals.blink?.status === 'pass';
+      }
+    } else {
+      matched = p.signals.blink?.status === 'pass' && p.verdict !== 'spoof';
+    }
+    const breakdown = decide({
+      document: {
+        docType,
+        fields,
+        warnings: ocrWarnings,
+        edited: fieldsEdited,
+        quality: idQuality ?? undefined,
+      },
+      match,
+      livenessVerdict: (livenessPayload?.verdict as Verdict) ?? null,
+      confirmMatched: matched,
+    });
+    setDecision(breakdown);
+
+    // Submit case for human review.
+    setSubmitError(null);
+    try {
+      const images: Record<string, string | undefined> = {
+        id_full: idDataUrl ?? undefined,
+        id_portrait: idPortraitUrl ?? undefined,
+        confirm: selfieCrops[0]?.dataUrl,
+      };
+      selfieCrops.slice(0, 4).forEach((c, i) => {
+        images[`selfie_${i}` as 'selfie_0'] = c.dataUrl;
+      });
+      const created = await createCase({
+        docType,
+        automatedDecision: breakdown.overall,
+        matchScore: match?.score,
+        livenessVerdict: livenessPayload?.verdict,
+        livenessScore: livenessPayload?.score,
+        document: maskDocument(fields, docType),
+        signals: livenessPayload?.signals,
+        pad: livenessPayload?.pad,
+        challenges: livenessPayload?.challenges,
+        session: {
+          sessionId: livenessPayload?.sessionId,
+          durationS: livenessPayload?.durationS,
+        },
+        images,
+      });
+      const link = `${window.location.origin}${import.meta.env.BASE_URL}case/${created.token}`;
+      setCaseLink(link);
+    } catch (e) {
+      setSubmitError(e instanceof Error ? e.message : 'Submit failed');
+    }
+
+    stopStream(streamRef.current);
+    streamRef.current = null;
+    setStream(null);
+    setEkycStep('submitted');
+  }
+
+  // ---------- Special routes ----------
+  if (isReview) {
+    return (
+      <div className="app">
+        <SiteHeader />
+        <ReviewApp />
+      </div>
+    );
+  }
+
+  if (caseToken) {
+    return (
+      <div className="app phone-shell">
+        <SiteHeader />
+        <CasePage token={caseToken} onHome={leaveSharedView} />
+      </div>
+    );
+  }
+
   if (sharedId) {
     return (
       <div className="app">
@@ -183,11 +452,11 @@ export function App() {
           <div className="shared-missing">
             <h1>Result not found</h1>
             <p>
-              No session with the id <code>{sharedId}</code> is stored on this
-              server. It may have been created on a different deployment, or the
-              link may be incomplete.
+              No session with the id <code>{sharedId}</code> is stored on this server.
             </p>
-            <button onClick={leaveSharedView}>Run your own session</button>
+            <button type="button" onClick={leaveSharedView}>
+              Run your own session
+            </button>
           </div>
         )}
         {sharedState === 'ready' && shared && (
@@ -201,7 +470,9 @@ export function App() {
               challenges={shared.challenges}
             />
             <div className="actions-row">
-              <button onClick={leaveSharedView}>Run your own session</button>
+              <button type="button" onClick={leaveSharedView}>
+                Run your own session
+              </button>
             </div>
           </>
         )}
@@ -209,17 +480,137 @@ export function App() {
     );
   }
 
+  // ---------- Landing ----------
+  if (flow === 'landing') {
+    return (
+      <div className="app phone-shell">
+        <SiteHeader />
+        <LandingStep
+          onStart={() => {
+            setFlow('ekyc');
+            setEkycStep('upload');
+          }}
+          onLivenessOnly={() => setFlow('liveness')}
+        />
+        <p className="footer-note">
+          Demo only. Not a regulated KYC product. Face model weights are for
+          research and demo use.
+        </p>
+      </div>
+    );
+  }
+
+  // ---------- eKYC journey ----------
+  if (flow === 'ekyc') {
+    return (
+      <div className="app phone-shell">
+        <SiteHeader />
+        <Stepper current={stepIndex(ekycStep)} />
+        {notice && (
+          <p className="notice" role="alert">
+            {notice}
+          </p>
+        )}
+
+        {ekycStep === 'upload' && (
+          <UploadStep
+            docType={docType}
+            onDocType={setDocType}
+            onReady={(url, q) => void onIdReady(url, q)}
+            onBack={() => setFlow('landing')}
+          />
+        )}
+
+        {ekycStep === 'fields' && (
+          <ReviewFieldsStep
+            docType={docType}
+            fields={fields}
+            loading={ocrLoading}
+            ocrError={ocrError}
+            onChange={(next, edited) => {
+              setFields(next);
+              if (edited) setFieldsEdited(true);
+            }}
+            onContinue={() => void beginEkycLiveness()}
+            onBack={() => setEkycStep('upload')}
+          />
+        )}
+
+        {ekycStep === 'liveness' && stream && (
+          <div className="step-card capture-step">
+            <h1>Face check</h1>
+            <p className="lede">Keep your face inside the circle and follow the prompts.</p>
+            <CaptureView
+              stream={stream}
+              duration={15}
+              sessionId={sessionId}
+              onComplete={(p) => void onLivenessComplete(p)}
+              onAbort={handleAbort}
+              onSelfies={(c) => void onSelfies(c)}
+              compact
+            />
+          </div>
+        )}
+
+        {ekycStep === 'passed' && <PassedStep onContinue={() => setEkycStep('confirm')} />}
+
+        {ekycStep === 'confirm' && (
+          <ConfirmStep onConfirm={() => void beginConfirmCapture()} busy={confirmBusy} />
+        )}
+
+        {ekycStep === 'confirm_capture' && stream && (
+          <div className="step-card capture-step">
+            <h1>Confirm with your face</h1>
+            <CaptureView
+              stream={stream}
+              duration={5}
+              sessionId={sessionId}
+              mode="confirm"
+              onComplete={(p) => void onConfirmComplete(p)}
+              onAbort={handleAbort}
+              onSelfies={(c) => setSelfieCrops((prev) => [...prev, ...c].slice(0, 4))}
+              compact
+            />
+          </div>
+        )}
+
+        {ekycStep === 'submitted' && decision && (
+          <>
+            {submitError && (
+              <p className="notice" role="alert">
+                Saved locally, but submit failed: {submitError}
+              </p>
+            )}
+            <SubmittedStep
+              decision={decision}
+              match={match}
+              livenessVerdict={livenessPayload?.verdict ?? null}
+              caseLink={caseLink}
+              onDone={() => {
+                setFlow('landing');
+                setEkycStep('upload');
+                setFields({});
+                setIdDataUrl(null);
+                setDecision(null);
+                setCaseLink(null);
+              }}
+            />
+          </>
+        )}
+      </div>
+    );
+  }
+
+  // ---------- Liveness-only (legacy demo) ----------
   return (
     <div className="app">
       <SiteHeader />
-
       <div className="hero">
         <h1>
           Liveness, on the <em>edge</em>
         </h1>
         <p className="lede">
-          A browser-side proof-of-life detector. Every inference runs on your
-          device. No images leave the page.
+          A browser-side proof-of-life detector. Every inference runs on your device.
         </p>
       </div>
 
@@ -233,13 +624,7 @@ export function App() {
         <div className="stage">
           <div className="video-card">
             {stream ? (
-              <video
-                ref={previewRef}
-                autoPlay
-                playsInline
-                muted
-                aria-label="Live camera preview"
-              />
+              <video ref={previewRef} autoPlay playsInline muted aria-label="Live camera preview" />
             ) : (
               <div className="preview-placeholder">Awaiting camera</div>
             )}
@@ -262,23 +647,17 @@ export function App() {
               </div>
               <div className="actions">
                 <button
+                  type="button"
                   className="primary"
                   disabled={!stream || !cameraId}
                   onClick={() => void startCapture()}
                 >
                   Start session
                 </button>
+                <button type="button" className="ghost" onClick={() => setFlow('landing')}>
+                  Back to eKYC
+                </button>
               </div>
-            </div>
-            <div className="panel">
-              <p>
-                Pick a duration, then follow the on-screen prompts. A
-                randomized prompt is what makes this not a video replay.
-              </p>
-              <p>
-                Everything runs locally. The result is the only thing sent to
-                the server, and only when a backend is reachable.
-              </p>
             </div>
           </div>
         </div>
@@ -290,18 +669,10 @@ export function App() {
             stream={stream}
             duration={duration}
             sessionId={sessionId}
-            onComplete={onComplete}
+            onComplete={(p) => void onLivenessComplete(p)}
             onAbort={handleAbort}
+            compact={false}
           />
-          <div className="side">
-            <div className="panel">
-              <p className="session-meta">{duration}s session</p>
-              <p>
-                Hold steady and follow the on-screen prompts. The countdown
-                starts once your face is framed.
-              </p>
-            </div>
-          </div>
         </div>
       )}
 
@@ -323,9 +694,8 @@ export function App() {
           />
           <div className="actions-row">
             <button
+              type="button"
               onClick={() => {
-                // Keep the live stream: MediaPipe is already warm, so the next
-                // run starts immediately instead of re-acquiring the camera.
                 setPayload(null);
                 setSessionId(newSessionId());
                 setPhase('setup');
@@ -333,35 +703,13 @@ export function App() {
             >
               Run another
             </button>
-            <a className="button-link" href={`/s/${payload.sessionId}`}>Open shareable link</a>
+            <a className="button-link" href={`${import.meta.env.BASE_URL}s/${payload.sessionId}`}>
+              Open shareable link
+            </a>
           </div>
           {error && <p className="submit-error">Not saved to the server: {error}</p>}
         </div>
       )}
-
-      <div className="colophon">
-        <div className="disclaimer" id="method" role="note" aria-label="Demo disclaimer">
-          <div>
-            <strong>Demo only.</strong>{' '}
-            This page performs a <span className="accent">liveness</span> check:
-            it confirms the person in front of the camera is a live human and
-            not a printout, a screen, or a held photo. It does not match a face
-            to any template, enroll you, or verify identity.
-            <span className="method">
-              Method: 478 landmarks plus 52 blendshapes drive four active signals
-              (blink, mouth, head turn, gaze) and randomized on-screen challenges.
-              Five presentation-attack heuristics inspect the cropped face ROI.
-              Hover any score on the result page for the source and threshold
-              behind it.
-            </span>
-          </div>
-        </div>
-        <p className="limits-note" id="limits">
-          Heuristic presentation-attack detection, not a trained model. It catches
-          flat printouts and naive screen replay. High-quality masks and angled
-          displays can still pass. Desktop browsers only.
-        </p>
-      </div>
     </div>
   );
 }
@@ -370,15 +718,25 @@ function SiteHeader() {
   return (
     <header className="site-header">
       <div className="brand">
-        <div className="brand-mark" aria-hidden="true">L</div>
+        <div className="brand-mark" aria-hidden="true">
+          e
+        </div>
         <div className="brand-name">
-          liveness<span className="dim">.demo</span>
+          ekyc<span className="dim">.demo</span>
         </div>
       </div>
       <nav className="nav-links" aria-label="Primary">
-        <a href="#method">Method</a>
-        <a href="#limits">Limits</a>
+        <a href={`${import.meta.env.BASE_URL}review`}>Review</a>
       </nav>
     </header>
   );
+}
+
+function loadImage(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('image load failed'));
+    img.src = dataUrl;
+  });
 }

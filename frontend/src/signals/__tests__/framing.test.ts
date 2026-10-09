@@ -3,6 +3,8 @@ import {
   createFramingState,
   updateFraming,
   framingStatus,
+  faceInOval,
+  DEFAULT_OVAL,
   FRAME_MIN_AREA,
   FRAME_MAX_JITTER,
 } from '../framing';
@@ -52,5 +54,33 @@ describe('framing state', () => {
   it('exposes FRAME_MIN_AREA and FRAME_MAX_JITTER as the gating thresholds', () => {
     expect(FRAME_MIN_AREA).toBe(0.06);
     expect(FRAME_MAX_JITTER).toBe(0.04);
+  });
+});
+
+describe('faceInOval', () => {
+  it('accepts a well-centred face of the right size', () => {
+    const box = {
+      x: DEFAULT_OVAL.cx - DEFAULT_OVAL.rx * 0.6,
+      y: DEFAULT_OVAL.cy - DEFAULT_OVAL.ry * 0.6,
+      w: DEFAULT_OVAL.rx * 1.2,
+      h: DEFAULT_OVAL.ry * 1.2,
+    };
+    const r = faceInOval(box);
+    expect(r.inside).toBe(true);
+    expect(r.hint).toBe('ready');
+  });
+
+  it('asks the user to move closer when too small', () => {
+    const box = {
+      x: DEFAULT_OVAL.cx - 0.05,
+      y: DEFAULT_OVAL.cy - 0.05,
+      w: 0.1,
+      h: 0.1,
+    };
+    expect(faceInOval(box).hint).toBe('move_closer');
+  });
+
+  it('rejects an empty box', () => {
+    expect(faceInOval({ x: 0, y: 0, w: 0, h: 0 }).hint).toBe('no_face');
   });
 });

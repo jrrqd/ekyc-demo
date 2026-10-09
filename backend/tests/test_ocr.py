@@ -1,0 +1,119 @@
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tiny_jpeg import data_url
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    monkeypatch.setenv("LIVENESS_DB", str(tmp_path / "ocr.db"))
+    monkeypatch.setenv("LIVENESS_DIST", str(tmp_path / "no-dist"))
+    monkeypatch.setenv("LIVENESS_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("MINIMAX_API_KEY", "sk-test")
+    monkeypatch.setenv("MINIMAX_API_HOST", "https://api.minimax.io")
+    monkeypatch.setenv("OCR_RATE_PER_MIN", "100")
+
+    import importlib
+    import app.main as main
+    import app.ocr as ocr
+
+    importlib.reload(ocr)
+    importlib.reload(main)
+    return TestClient(main.app)
+
+
+def test_ocr_missing_key_returns_503(monkeypatch, tmp_path):
+    monkeypatch.setenv("LIVENESS_DB", str(tmp_path / "nokey.db"))
+    monkeypatch.setenv("LIVENESS_DIST", str(tmp_path / "no-dist"))
+    monkeypatch.setenv("LIVENESS_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("MINIMAX_API_KEY", "")
+    monkeypatch.setenv("OCR_RATE_PER_MIN", "100")
+
+    import importlib
+    import app.main as main
+
+    importlib.reload(main)
+    c = TestClient(main.app)
+    r = c.post("/api/ocr", json={"docType": "ktp", "image": data_url()})
+    assert r.status_code == 503
+
+
+def test_ocr_success_mocked(client, monkeypatch):
+    payload = {
+        "nik": "3273015708900002",
+        "nama": "SITI RAHAYU",
+        "tempat_lahir": "BANDUNG",
+        "tanggal_lahir": "17-08-1990",
+        "jenis_kelamin": "PEREMPUAN",
+        "alamat": "JL MERDEKA",
+        "rt_rw": "003/005",
+        "kel_desa": "CITARUM",
+        "kecamatan": "BANDUNG WETAN",
+        "agama": "ISLAM",
+        "status_perkawinan": "BELUM KAWIN",
+        "pekerjaan": "KARYAWAN",
+        "kewarganegaraan": "WNI",
+        "berlaku_hingga": "SEUMUR HIDUP",
+        "provinsi": "JAWA BARAT",
+        "kota": "BANDUNG",
+    }
+
+    import app.ocr as ocr_mod
+
+    monkeypatch.setattr(
+        ocr_mod, "call_minimax_vlm", lambda *a, **k: json.dumps(payload)
+    )
+
+    r = client.post("/api/ocr", json={"docType": "ktp", "image": data_url()})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["fields"]["nik"] == "3273015708900002"
+    assert body["docType"] == "ktp"
+    assert body["warnings"] == []
+
+
+def test_ocr_rejects_bad_doc_type(client):
+    r = client.post("/api/ocr", json={"docType": "passport", "image": data_url()})
+    assert r.status_code == 422
+
+
+def test_ocr_extract_json_helper():
+    from app.ocr import extract_json_object
+
+    assert extract_json_object('{"a":1}') == {"a": 1}
+    assert extract_json_object('```json\n{"a": 2}\n```') == {"a": 2}
+    assert extract_json_object('Here you go:\n{"a": 3}\nThanks') == {"a": 3}
+
+
+def test_ocr_malformed_model_output(client, monkeypatch):
+    import app.ocr as ocr_mod
+
+    monkeypatch.setattr(ocr_mod, "call_minimax_vlm", lambda *a, **k: "not json at all")
+    r = client.post("/api/ocr", json={"docType": "ktp", "image": data_url()})
+    assert r.status_code in (422, 502)
+
+
+def test_ocr_rate_limit(monkeypatch, tmp_path):
+    monkeypatch.setenv("LIVENESS_DB", str(tmp_path / "rl.db"))
+    monkeypatch.setenv("LIVENESS_DIST", str(tmp_path / "no-dist"))
+    monkeypatch.setenv("LIVENESS_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("MINIMAX_API_KEY", "sk-test")
+    monkeypatch.setenv("OCR_RATE_PER_MIN", "1")
+
+    import importlib
+    import app.main as main
+    import app.ocr as ocr_mod
+    import app.rate_limit as rl
+
+    importlib.reload(rl)
+    importlib.reload(ocr_mod)
+    importlib.reload(main)
+
+    monkeypatch.setattr(
+        ocr_mod, "call_minimax_vlm", lambda *a, **k: json.dumps({"nik": "1"})
+    )
+    c = TestClient(main.app)
+    assert c.post("/api/ocr", json={"docType": "ktp", "image": data_url()}).status_code == 200
+    assert c.post("/api/ocr", json={"docType": "ktp", "image": data_url()}).status_code == 429

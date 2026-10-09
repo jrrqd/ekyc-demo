@@ -10,7 +10,7 @@ const PAD_LABEL: Record<PadFinding['kind'], string> = {
   specular: 'Specular hotspot',
 };
 
-const PAD_PROV: Record<PadFinding['kind'], any> = {
+const PAD_PROV: Record<PadFinding['kind'], (typeof PROVENANCE)[keyof typeof PROVENANCE]> = {
   flat_texture: PROVENANCE.padFlat,
   screen_pattern: PROVENANCE.padScreen,
   rigid_framing: PROVENANCE.padRigid,

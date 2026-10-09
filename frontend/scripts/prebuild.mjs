@@ -1,15 +1,9 @@
 #!/usr/bin/env node
-// Pre-build: download MediaPipe FaceLandmarker wasm + model into
-// public/liveness/wasm/. Idempotent: skips files that already exist and pass a
-// size sanity check.
-//
-// The wasm lives under public/liveness/ (not public/) so the Vite build copies
-// it to dist/liveness/wasm/ — matching the `base: '/liveness/'` we use so the
-// deployment URL liveness-demo-five.vercel.app/liveness/ serves the model and
-// the sibling wasm files together.
+// Pre-build: download MediaPipe FaceLandmarker wasm + model, onnxruntime-web
+// wasm, and the face recognition ONNX into public/liveness/wasm/.
 
-import { createWriteStream, mkdirSync, statSync, existsSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { createWriteStream, mkdirSync, statSync, existsSync, copyFileSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname as pathDirname } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -19,6 +13,7 @@ import { Readable } from 'node:stream';
 const __dirname = pathDirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = pathDirname(__dirname) + '/public';
 const WASM_DIR = `${PUBLIC_DIR}/liveness/wasm`;
+const NPM_ROOT = pathDirname(__dirname) + '/node_modules';
 
 const FILES = [
   {
@@ -26,10 +21,14 @@ const FILES = [
     url: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
     minBytes: 1_000_000,
   },
+  {
+    // MobileFaceNet ArcFace (immich buffalo_s recognition). Research/demo use.
+    name: 'models/face_recognizer.onnx',
+    url: 'https://huggingface.co/immich-app/buffalo_s/resolve/main/recognition/model.onnx',
+    minBytes: 5_000_000,
+  },
 ];
 
-// Files to copy from node_modules/@mediapipe/tasks-vision/ into the wasm dir.
-// Each entry is [src_relative_to_pkg_root, dst_relative_to_WASM_DIR].
 const TASKS_VISION_COPIES = [
   ['wasm/vision_wasm_internal.js', 'tasks-vision/vision_wasm_internal.js'],
   ['wasm/vision_wasm_internal.wasm', 'tasks-vision/vision_wasm_internal.wasm'],
@@ -56,6 +55,41 @@ async function downloadOnce(url, dest, minBytes) {
   }
 }
 
+function copyOrtWasm() {
+  const ortDir = join(NPM_ROOT, 'onnxruntime-web', 'dist');
+  if (!existsSync(ortDir)) {
+    throw new Error('onnxruntime-web not installed; cannot vendor wasm');
+  }
+  const destDir = join(WASM_DIR, 'ort');
+  mkdirSync(destDir, { recursive: true });
+
+  // UMD entry used by embedder.ts (loads as a classic script).
+  const umd = join(ortDir, 'ort.wasm.min.js');
+  if (!existsSync(umd)) throw new Error(`missing ${umd}`);
+  copyFileSync(umd, join(destDir, 'ort.wasm.min.js'));
+
+  for (const name of readdirSync(ortDir)) {
+    if (
+      name.endsWith('.wasm') ||
+      name.endsWith('.mjs') ||
+      name.includes('wasm-core') ||
+      name.includes('wasm-simd') ||
+      name.includes('wasm-threaded')
+    ) {
+      // Keep the set small: only the wasm binaries + the UMD helper siblings.
+      if (name.endsWith('.wasm') || name === 'ort.wasm.min.js' || name.startsWith('ort-wasm')) {
+        copyFileSync(join(ortDir, name), join(destDir, name));
+      }
+    }
+  }
+  // Always copy every .wasm under dist/.
+  for (const name of readdirSync(ortDir)) {
+    if (name.endsWith('.wasm')) {
+      copyFileSync(join(ortDir, name), join(destDir, name));
+    }
+  }
+}
+
 async function main() {
   mkdirSync(`${WASM_DIR}/models`, { recursive: true });
   mkdirSync(`${WASM_DIR}/tasks-vision`, { recursive: true });
@@ -66,7 +100,7 @@ async function main() {
     await downloadOnce(f.url, dest, f.minBytes);
   }
 
-  const npmDir = `${pathDirname(__dirname)}/node_modules/@mediapipe/tasks-vision`;
+  const npmDir = `${NPM_ROOT}/@mediapipe/tasks-vision`;
   for (const [relSrc, relDst] of TASKS_VISION_COPIES) {
     const src = `${npmDir}/${relSrc}`;
     const dest = `${WASM_DIR}/${relDst}`;
@@ -79,6 +113,7 @@ async function main() {
     }
   }
 
+  copyOrtWasm();
   process.stdout.write('prebuild: wasm assets ready\n');
 }
 

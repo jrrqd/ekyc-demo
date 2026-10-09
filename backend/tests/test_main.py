@@ -7,8 +7,11 @@ from fastapi.testclient import TestClient
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("LIVENESS_DB", str(tmp_path / "test.db"))
     monkeypatch.setenv("LIVENESS_DIST", str(tmp_path / "no-dist"))
-    from app.main import app
-    return TestClient(app)
+    monkeypatch.setenv("LIVENESS_MEDIA_DIR", str(tmp_path / "media"))
+    import importlib
+    import app.main as main
+    importlib.reload(main)
+    return TestClient(main.app)
 
 
 @pytest.fixture
@@ -25,6 +28,7 @@ def served(monkeypatch, tmp_path):
     monkeypatch.setenv("LIVENESS_DB", str(tmp_path / "served.db"))
     monkeypatch.setenv("LIVENESS_DIST", str(dist))
     monkeypatch.setenv("LIVENESS_BASE", "/liveness")
+    monkeypatch.setenv("LIVENESS_MEDIA_DIR", str(tmp_path / "media"))
 
     import importlib
     import app.main as main

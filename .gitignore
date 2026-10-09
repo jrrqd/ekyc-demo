@@ -9,6 +9,10 @@ dist
 *.key
 .env
 .env.local
+backend/.env
+
+# Local OCR spike specimen (may look like a real ID).
+scripts/ktp_specimen.jpg
 .venv
 __pycache__
 *.db
