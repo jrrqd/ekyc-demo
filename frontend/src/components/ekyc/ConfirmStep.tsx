@@ -16,8 +16,9 @@ export function ConfirmStep({
       </div>
       <h1>Your identity is ready for review</h1>
       <p className="lede">
-        For final confirmation, accept the terms and sign with your face. A
-        person on our team will then verify your submission.
+        This is a sample scenario for when face matching or liveness fails and
+        manual verification is needed. Accept the terms and sign with your face
+        so a person can review your submission.
       </p>
       <label className="checkbox-row">
         <input
@@ -26,9 +27,9 @@ export function ConfirmStep({
           onChange={(e) => setAgreed(e.target.checked)}
         />
         <span>
-          I agree to the demo terms. My ID image was sent to MiniMax for OCR. My
-          ID image and selfies may be stored for up to 7 days for human review,
-          and I can delete them any time.
+          I agree to the demo terms. My ID image is processed on the backend to
+          read the text and is not stored for that step. I can delete any review
+          photos any time.
         </span>
       </label>
       <button

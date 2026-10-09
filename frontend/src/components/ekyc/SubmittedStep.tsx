@@ -18,12 +18,16 @@ export function SubmittedStep({
     <div className="step-card">
       <div className="status-banner pending">
         <strong>Submitted for human review</strong>
-        <p>A person on our team will confirm your verification.</p>
+        <p>
+          Sample scenario: when face matching or liveness fails, a person
+          confirms your verification manually.
+        </p>
       </div>
 
       <h1>Automated checks</h1>
       <p className="lede">
-        These are recommendations for the reviewer. The final decision is human.
+        These scores are advisory for the reviewer. In a real fail path, the
+        final decision is always human.
       </p>
 
       <div className="check-cards">

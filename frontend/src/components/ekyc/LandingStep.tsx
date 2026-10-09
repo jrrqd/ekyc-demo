@@ -15,8 +15,8 @@ export function LandingStep({
       </p>
       <ul className="bullet-list">
         <li>Indonesian KTP or Philippine PhilSys ID</li>
-        <li>ID text is read by MiniMax vision. The image is sent for OCR only.</li>
-        <li>Selfies and the ID image are stored for up to 7 days for human review. You can delete them any time.</li>
+        <li>ID text is read on our backend. For privacy, that image is not stored after processing.</li>
+        <li>Selfies used for human review can be deleted any time.</li>
         <li>Face matching and liveness run on your device.</li>
       </ul>
       <button type="button" className="primary block" onClick={onStart}>
