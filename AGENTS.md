@@ -102,6 +102,22 @@ frontend/src/
 ├── pad/
 │   ├── pad.ts             PadReducer class: collects samples → produces PadFinding[].
 │   └── roi.ts             faceBoundingBox, boxIoU, drawRoi, drawLandmarks (canvas).
+├── ekyc/
+│   ├── documents.ts       KTP + PhilSys field schemas, NIK/PCN validation, masking.
+│   ├── decision.ts        decide() → approved / review / rejected, with a breakdown.
+│   ├── confirm.ts         Pure rules for the 5s confirm capture. lastCrop,
+│   │                      canAttemptMatch, fallbackConfirmed. Testable without a DOM.
+│   ├── embedSelfies.ts    Awaitable crop→embedding helper used after CaptureView finishes.
+│   ├── imagePrep.ts       Client-side conditioning: downscale, Laplacian blur, glare.
+│   ├── ocr.ts             POST /api/ocr client. The MiniMax key never reaches here.
+│   ├── cases.ts           POST /api/cases client + visitor token links.
+│   ├── reviewApi.ts       Reviewer console client (credentials: include).
+│   └── __tests__/         documents, decision, confirm, embedSelfies.
+├── face/
+│   ├── align.ts           5-point alignment to the 112×112 ArcFace template.
+│   ├── embedder.ts        Lazy onnxruntime-web MobileFaceNet embedder.
+│   ├── match.ts           Cosine similarity, MATCH_ACCEPT / MATCH_REVIEW bands.
+│   └── __tests__/         align, match.
 ├── components/
 │   ├── CameraPicker.tsx   enumerateDevices + label after permission grant.
 │   ├── DurationSelect.tsx Dropdown for 5/15/30.
@@ -120,6 +136,7 @@ frontend/src/
 - **App code must not import from `@mediapipe/tasks-vision` at all, types included.** `session/landmarker.ts` declares its own `Landmark`, `Category`, `FaceDetectionResult` and `FaceLandmarkerLike` types describing only the surface this app uses. This keeps the package out of the module graph (it is a build-time-only source for the vendored wasm), so the app compiles without it installed and nothing can accidentally pull the bundle back in. The package stays in `dependencies` because `prebuild.mjs` reads its wasm files out of `node_modules`.
 - **Zero `any` outside tests.** `tsconfig.json` sets `noUnusedLocals` / `noUnusedParameters`, and the codebase holds a `0 \u0037grep -rn ": any" src/\u0027` bar. Use `unknown` in catch clauses (see `errorMessage()` in `CaptureView.tsx`, `describeError()` in `landmarker.ts`) and give domain values a real type (see `ChallengeResult` in `signals/challenge.ts`, which replaced a `kind: 'challenge' as any` cast).
 - **Vendor wasm in `public/liveness/wasm/`** so no runtime CDN. `prebuild.mjs` runs before every build and dev (`prebuild` / `predev` scripts) and refreshes it from the `@mediapipe/tasks-vision` node_module plus a download of the face_landmarker.task model. **`.gitignore` excludes `frontend/public/liveness/wasm/`** — the file is regenerated, so the repo stays small.
+- **`prebuild.mjs` prunes any wasm directory it does not manage.** `MANAGED_WASM_DIRS` is `models`, `tasks-vision`, `ort`; `pruneStaleWasmDirs()` deletes every other directory under `public/liveness/wasm/` before vendoring. Without it, leftovers from a reverted approach (a `face-api/` and a `tesseract/` tree, 12 MB) ship in `dist/` forever, because nothing ever cleaned them. If you add a fourth vendored directory, add it to `MANAGED_WASM_DIRS` or the next build will delete it.
 - **`base: '/liveness/'` in `vite.config.ts`, and the wasm lives under `public/liveness/`.** These two must agree. Vite copies `public/<x>/` to `dist/<x>/` verbatim (it does *not* apply `base` to `public/` assets), so putting the wasm at `public/wasm/` while the page loads from `/liveness/` means the browser requests `/liveness/wasm/...` and gets a 404. `session/landmarker.ts` hardcodes `const BASE = '/liveness'` for the same reason. **If you change one, change both.**
 - **State machine phases**: `idle → acquiring → running → done`. `App.tsx` owns the phase; `CaptureView` owns the per-frame loop. Runtime is created in `createSessionRuntime` and disposed when the component unmounts.
 - **The API path comes from `import.meta.env.BASE_URL`, never a literal.** `session/api.ts` joins it with `/api/sessions`. A hardcoded `/api` breaks in production: the request escapes the `/liveness/` prefix, lands in nginx's `location /`, and is redirected to the `/simosnai` co-tenant app. Local dev hides this because the Vite proxy answers `/api`. `BASE` lives in `vite.config.ts` so the dev proxy and the runtime URL cannot drift.
@@ -128,6 +145,7 @@ frontend/src/
 - **Per-frame work is bounded.** The face ROI is redrawn at most once per second (`PAD_ROI_INTERVAL_MS`), not every frame. Blendshape lookup avoids allocating a dictionary per frame. The landmark dots are drawn as one batched path, not 478 `arc()` calls. Keep it that way: anything in `runtime.tick()` runs 30-60x per second.
 - **PAD spectrum uses a radix-2 FFT.** `pad/pad.ts` computes the row magnitude spectrum with an O(N log N) Cooley-Tukey transform, with the naive DFT retained only as a fallback for non-power-of-two lengths. `spectrumRatio` forces `cols` to 64 or 128 so the fast path always hits.
 - **Single CSS file** (`styles.css`). Use CSS variables for theme. No CSS-in-JS, no Tailwind, no preprocessor.
+- **Motion lives in the `Motion` block at the end of `styles.css`.** Two rules govern it. First, motion never carries meaning on its own: colour and dot state stay the source of truth, so every animation must end on the element's natural static state and the page must read correctly with animation stripped. Second, infinite loops are only for states that persist for seconds and mean something (acquiring face guide, pending signal dot, get-ready countdown). The framing state flickers frame to frame, so `.stable` / `.unsteady` are transition-only and must never loop, or the guide stutters. Animate only `opacity`, `transform`, `border-color`, `box-shadow` so the capture loop keeps its frame budget. `.capture-step` fades only, never transforms: a transform on an ancestor of the live video would promote it to a containing block. Stagger short fixed lists with `nth-child` rather than an inline index prop.
 - **No emojis, no decorative comments**. Keep code style minimal.
 - **Design language: light fintech, single accent, mobile-first.** Near-white surface (`--bg-base: #f4f7f7`), white cards, slate ink, one teal accent (`--accent: #0d9488`), radii 8/12/16/24. Phone-width shell (max ~440px) for the journey; reviewer console is desktop-first. Masked face frame (video visible only inside a solid oval). Prefer soft elevation over dark glass.
 - **Anti-slop rules** (from the taste-skill brief): no em-dashes (`-`) in any user-visible string; no section-number eyebrows; no "Quietly in use at" / "Field notes" / locale strips; no scroll cues; one CTA per intent; one theme throughout; `prefers-reduced-motion` honored for any animation; corner-bracket marks and dot status indicators carry real semantic state. The full pre-flight checklist is in the source comment of `styles.css` (Section 14 of the design-taste-frontend skill).
@@ -250,6 +268,8 @@ Each of these was a real bug found in review. Reverting any of them reintroduces
 | Capture video | reused the preview `MediaStream` on a fresh `<video>`; the element could stay `active` and report dimensions while decoding **every frame to black** | `startCapture()` opens a dedicated track per capture phase (`App.tsx`) |
 | Black frames | undetected: `ended`/`mute` never fire, MediaPipe returns a degenerate landmark cluster, user saw a bogus `face 0.0%` then a silent bounce after 12s | `meanLuma` watchdog (`CaptureView.tsx`) aborts in ~1.5s with `camera_black_frames` |
 | Abort feedback | `onAbort(reason)` was called with a reason and `App.handleAbort` ignored it, so every abort bounced silently | `abortMessage(reason)` in `constants.ts`, rendered as `.notice` on setup |
+| Confirm capture | confirm crops appended into `selfieCrops` then `[...prev, ...c].slice(0, 4)` on an array the 15s session had already filled, so every confirm frame was discarded. The `confirm` image slot got a session frame, and the "same person" check compared two frames from one session, so it always passed | Confirm crops arrive on `onComplete(payload, selfies)` separately from session selfies; `ekyc/confirm.ts` holds `lastCrop` / `canAttemptMatch` / `fallbackConfirmed` as pure rules |
+| Face match race | `onSelfies` then `onComplete` fired back-to-back; App read `selfieEmbeddings` / `confirmCrops` from React state that had not updated yet, so match stayed null and confirm fell back to blink | `CaptureView` passes crops with `onComplete(payload, selfies)`; App awaits `embedSelfieCrops` before `bestMatch` / confirm compare |
 
 ---
 
@@ -318,8 +338,8 @@ Open http://localhost:5173/liveness/ (the Vite `base`). The `predev` hook downlo
 
 ### Tests
 ```bash
-cd frontend && npx vitest run      # 70 tests (signals, framing/oval, ekyc docs/decision, face match/align, routing)
-cd backend  && python -m pytest    # 34 tests: sessions, OCR mock, cases/review, auth, media, migration
+cd frontend && npx vitest run      # 83 tests (signals, framing/oval, ekyc docs/decision/confirm/embed, face match/align, routing)
+cd backend  && python -m pytest    # 38 tests: sessions, OCR mock, cases/review, auth, media, migration, rate limit, purge sync
 ```
 
 ### Production build
@@ -434,12 +454,12 @@ and re-check any number you quote from this file against the code.
 ```bash
 cd frontend
 npx tsc -b --noEmit          # 0 errors required (strict + noUnusedLocals)
-npx vitest run               # 70 tests
+npx vitest run               # 83 tests
 npx vite build               # dist/assets/*.js + dist/liveness/wasm/ (MediaPipe + ORT + face model)
 
 cd ../backend
 . .venv/bin/activate
-python -m pytest tests -q    # 34 tests
+python -m pytest tests -q    # 38 tests
 ```
 
 Spot-checks that catch the mistakes this codebase is prone to:

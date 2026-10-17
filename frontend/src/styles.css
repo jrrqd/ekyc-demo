@@ -51,8 +51,10 @@
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
   --t-fast: 140ms;
   --t-med: 240ms;
+  --t-slow: 420ms;
 
   --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.06);
   --phone-max: 440px;
@@ -357,6 +359,119 @@ select:focus-visible, input:focus-visible {
   font-weight: 700;
 }
 
+/* ID scan preview on the details step */
+.id-scan-preview {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 12px;
+  align-items: center;
+  margin: 0 0 16px;
+}
+.id-scan-full {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--r-2);
+  border: 1px solid var(--line);
+  background: var(--bg-raised);
+}
+.id-scan-full img {
+  display: block;
+  width: 100%;
+  max-height: 140px;
+  object-fit: cover;
+}
+.id-scan-portrait {
+  width: 72px;
+  height: 90px;
+  object-fit: cover;
+  border-radius: var(--r-1);
+  border: 1px solid var(--line);
+  background: var(--bg-raised);
+}
+.id-scan-line {
+  position: absolute;
+  left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  box-shadow: 0 0 12px var(--accent-glow);
+  animation: id-scan 1.6s var(--ease-out) infinite;
+  pointer-events: none;
+}
+@keyframes id-scan {
+  0% { top: 8%; opacity: 0; }
+  15% { opacity: 1; }
+  85% { opacity: 1; }
+  100% { top: 92%; opacity: 0; }
+}
+
+/* Face match pair + similarity meter */
+.face-match-card {
+  margin: 16px 0 20px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--bg-raised);
+  text-align: left;
+}
+.face-match-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.face-match-pair figure { margin: 0; }
+.face-match-pair img,
+.face-match-empty {
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+  border-radius: var(--r-1);
+  border: 1px solid var(--line);
+  background: var(--bg-elevated);
+}
+.face-match-empty {
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  font-size: var(--t-small);
+}
+.face-match-pair figcaption {
+  margin-top: 6px;
+  font-size: var(--t-mono);
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  text-align: center;
+}
+.face-match-meter { margin-top: 12px; }
+.face-match-meter-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 6px;
+  font-size: var(--t-small);
+  color: var(--text-secondary);
+}
+.face-match-meter-label strong { font-variant-numeric: tabular-nums; }
+.face-match-bar {
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--line);
+  overflow: hidden;
+}
+.face-match-bar-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transform-origin: left center;
+  animation: bar-grow var(--t-slow) var(--ease-out) both;
+}
+.face-match-meter.accept .face-match-bar-fill { background: var(--accent); }
+.face-match-meter.review .face-match-bar-fill { background: var(--state-warn); }
+.face-match-meter.reject .face-match-bar-fill { background: var(--state-fail); }
+@keyframes bar-grow {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+
 .status-banner {
   border-radius: var(--r-2);
   padding: 14px 16px;
@@ -494,6 +609,73 @@ select:focus-visible, input:focus-visible {
 .face-guide.lost { color: #94a3b8; }
 .face-guide.unsteady { color: var(--state-warn); }
 .face-guide.stable { color: var(--accent); }
+
+.oval-progress {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.oval-progress {
+  /* Size the svg ellipse to match .face-guide::before (min(70%, 280px) wide, 4:5). */
+  padding: 0;
+}
+.oval-progress ellipse {
+  /* Centered via viewBox; scale via CSS so it tracks the guide. */
+  transform-box: fill-box;
+}
+/* Pin the SVG to the same box as the dashed oval. */
+.video-card > .oval-progress {
+  width: min(70%, 280px);
+  height: auto;
+  aspect-ratio: 4 / 5;
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -52%);
+}
+.oval-progress-track {
+  stroke: rgba(255, 255, 255, 0.18);
+}
+.oval-progress-arc {
+  stroke: #5eead4;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 100ms linear;
+  transform-origin: center;
+  transform: rotate(-90deg);
+  transform-box: fill-box;
+}
+
+.challenge-pass-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(70%, 280px);
+  aspect-ratio: 4 / 5;
+  transform: translate(-50%, -52%);
+  border: 3px solid #5eead4;
+  border-radius: 50%;
+  pointer-events: none;
+  z-index: 3;
+  animation: ring-out 700ms var(--ease-out) 1 both;
+}
+
+.challenge-pass-pill {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  background: rgba(13, 148, 136, 0.85);
+  color: #ecfdf5;
+  font-size: var(--t-mono);
+  font-family: var(--font-mono);
+  animation: rise-in var(--t-med) var(--ease-out) both;
+}
 
 .instruction-banner {
   position: absolute;
@@ -997,6 +1179,237 @@ select:focus-visible, input:focus-visible {
 .timer-warn { color: var(--state-fail); font-weight: 600; }
 .case-detail h1 { margin-top: 8px; }
 .muted { color: var(--text-muted); }
+.review-shortcuts { font-size: var(--t-small); margin: 0 0 12px; }
+.review-compare-hero,
+.review-telemetry {
+  margin: 16px 0;
+}
+.review-pad-card { margin-top: 10px; }
+.review-compare-hero h2,
+.review-telemetry h2 {
+  margin: 0 0 10px;
+  font-size: var(--t-h3);
+  font-weight: 600;
+}
+.review-compare-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 12px;
+}
+.review-compare-pair figure { margin: 0; }
+.review-compare-pair img {
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  object-fit: cover;
+  border-radius: var(--r-2);
+  border: 1px solid var(--line);
+  background: var(--bg-raised);
+}
+.review-compare-pair figcaption {
+  margin-top: 4px;
+  font-size: var(--t-mono);
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/*
+ * Motion
+ *
+ * Everything below animates opacity, transform, border-color, or box-shadow, so
+ * the work stays on the compositor and the capture loop keeps its frame budget
+ * (see AGENTS.md, per-frame work is bounded).
+ *
+ * Two rules shape this section.
+ *
+ * Motion never carries meaning on its own. Colour and dot state remain the
+ * source of truth; motion only confirms a change the user already earned. With
+ * prefers-reduced-motion set, the block at the end of this file strips all of it
+ * and every element still reads correctly, because every animation here ends on
+ * the element's natural static state.
+ *
+ * Infinite loops are reserved for states that persist for seconds and mean
+ * something: the acquiring face guide, a signal still being evaluated, and the
+ * three second get-ready countdown. The framing state can flicker frame to
+ * frame, so stable and unsteady stay transition-driven and never loop.
+ */
+
+@keyframes step-in {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes dot-pop {
+  0% { transform: scale(0.55); }
+  62% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+
+@keyframes ring-out {
+  from { opacity: 0.55; transform: scale(1); }
+  to { opacity: 0; transform: scale(2.1); }
+}
+
+@keyframes breathe {
+  0%, 100% { opacity: 0.4; transform: scale(0.97); }
+  50% { opacity: 0.95; transform: scale(1); }
+}
+
+@keyframes dot-pulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+
+@keyframes mark-pop {
+  0% { opacity: 0; transform: scale(0.62); }
+  68% { transform: scale(1.05); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+/* Step changes. Every eKYC step is a different JSX branch, so the card mounts
+   fresh each time and the entrance runs without any JS. */
+.step-card {
+  animation: step-in var(--t-slow) var(--ease-out) both;
+}
+
+/* The capture step holds a live video and canvas. Animating a transform on an
+   ancestor of the video would promote it to a containing block for the length of
+   the animation, so this one fades only. */
+.capture-step {
+  animation-name: fade-in;
+  animation-duration: var(--t-med);
+}
+
+/* Stepper. The pop fires when an item gains .done or .current, because a rule
+   that starts matching a mounted element begins its animation there. */
+.stepper-item.current .stepper-dot {
+  animation: dot-pop 340ms var(--ease-spring) both;
+}
+.stepper-item.done .stepper-dot {
+  animation: dot-pop 300ms var(--ease-out) both;
+}
+.stepper-label { transition: color var(--t-med) var(--ease-out); }
+
+/* Short fixed lists, staggered by nth-child so no component needs an inline
+   index just to drive a delay. */
+.bullet-list li,
+.check-card {
+  animation: rise-in var(--t-slow) var(--ease-out) both;
+}
+.bullet-list li:nth-child(1), .check-card:nth-child(1) { animation-delay: 40ms; }
+.bullet-list li:nth-child(2), .check-card:nth-child(2) { animation-delay: 110ms; }
+.bullet-list li:nth-child(3), .check-card:nth-child(3) { animation-delay: 180ms; }
+.bullet-list li:nth-child(4), .check-card:nth-child(4) { animation-delay: 250ms; }
+.bullet-list li:nth-child(5), .check-card:nth-child(5) { animation-delay: 320ms; }
+
+/* The face guide. Only the acquiring state loops. stable and unsteady can
+   alternate frame to frame, and restarting a loop on every flip reads as a
+   stutter, so they get a transition and nothing more. */
+.face-guide::before {
+  transition: color var(--t-med) var(--ease-out),
+              box-shadow var(--t-med) var(--ease-out),
+              opacity var(--t-med) var(--ease-out);
+}
+.face-guide.lost::before {
+  animation: breathe 2400ms var(--ease-out) infinite;
+}
+.face-guide.stable::before {
+  box-shadow: 0 0 0 1px var(--accent-glow), 0 0 26px var(--accent-glow);
+}
+
+/* A new challenge swaps the prompt text. The key on that node remounts it, so a
+   short lift marks the change without touching aria-live. */
+.instruction-banner .prompt {
+  animation: rise-in var(--t-med) var(--ease-out) both;
+}
+.instruction-banner .hint {
+  animation: fade-in var(--t-slow) var(--ease-out) 60ms both;
+}
+
+.phase-chip.getready {
+  animation: dot-pulse 1600ms var(--ease-out) infinite;
+}
+
+.timer.urgent {
+  color: #fca5a5;
+  animation: dot-pulse 900ms var(--ease-out) infinite;
+}
+
+/* Signal chips. A pending dot breathes so the user can see the session is
+   working rather than stalled. The lock pop fires once, on the pass. */
+.chip .dot {
+  transition: background var(--t-med) var(--ease-out),
+              box-shadow var(--t-med) var(--ease-out);
+}
+.chip.pending .dot {
+  animation: dot-pulse 1800ms var(--ease-out) infinite;
+}
+.chip.pass .dot {
+  animation: dot-pop 380ms var(--ease-spring) both;
+}
+
+.success-mark {
+  position: relative;
+  animation: mark-pop var(--t-slow) var(--ease-spring) both;
+}
+.success-mark::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  animation: ring-out 900ms var(--ease-out) 1 both;
+  pointer-events: none;
+}
+
+.status-banner,
+.notice {
+  animation: rise-in var(--t-med) var(--ease-out) both;
+}
+
+/* Pressable affordances. The active rule is restated after hover at equal
+   specificity so a press always beats a hover. */
+.dropzone {
+  transition: border-color var(--t-med) var(--ease-out),
+              background var(--t-med) var(--ease-out),
+              transform var(--t-med) var(--ease-out);
+}
+.dropzone:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+.dropzone-icon {
+  transition: transform var(--t-med) var(--ease-out),
+              background var(--t-med) var(--ease-out);
+}
+.dropzone:hover .dropzone-icon {
+  transform: scale(1.08);
+}
+
+button.primary {
+  transition: background var(--t-fast) var(--ease-out),
+              border-color var(--t-fast) var(--ease-out),
+              transform var(--t-fast) var(--ease-out),
+              box-shadow var(--t-med) var(--ease-out);
+}
+button.primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px var(--accent-glow);
+}
+button.primary:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: none;
+}
 
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }

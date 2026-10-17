@@ -7,6 +7,8 @@ export function ReviewFieldsStep({
   fields,
   loading,
   ocrError,
+  idPreviewUrl,
+  idPortraitUrl,
   onChange,
   onContinue,
   onBack,
@@ -15,6 +17,8 @@ export function ReviewFieldsStep({
   fields: DocumentFields;
   loading: boolean;
   ocrError: string | null;
+  idPreviewUrl: string | null;
+  idPortraitUrl: string | null;
   onChange: (next: DocumentFields, edited: boolean) => void;
   onContinue: () => void;
   onBack: () => void;
@@ -31,6 +35,20 @@ export function ReviewFieldsStep({
           ? 'Reading your ID…'
           : 'We filled these from your ID. Fix anything that looks wrong.'}
       </p>
+
+      {(idPreviewUrl || idPortraitUrl) && (
+        <div className={`id-scan-preview ${loading ? 'scanning' : ''}`}>
+          {idPreviewUrl && (
+            <div className="id-scan-full">
+              <img src={idPreviewUrl} alt="Uploaded ID" />
+              {loading && <div className="id-scan-line" aria-hidden="true" />}
+            </div>
+          )}
+          {idPortraitUrl && (
+            <img src={idPortraitUrl} alt="ID portrait" className="id-scan-portrait" />
+          )}
+        </div>
+      )}
 
       {ocrError && (
         <p className="notice" role="alert">

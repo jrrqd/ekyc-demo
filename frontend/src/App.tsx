@@ -26,11 +26,17 @@ import { runOcr } from './ekyc/ocr';
 import { decide, type DecisionBreakdown } from './ekyc/decision';
 import { createCase } from './ekyc/cases';
 import { maskDocument } from './ekyc/documents';
-import { detectFaceInImage } from './session/landmarker';
-import { embedFace } from './face/embedder';
+import {
+  detectFaceInImage,
+  getFaceLandmarker,
+  getImageFaceLandmarker,
+} from './session/landmarker';
+import { embedFace, getEmbedderSession } from './face/embedder';
 import { bestMatch, matchEmbeddings, MATCH_ACCEPT } from './face/match';
 import { faceBoundingBox } from './pad/roi';
 import { cropNormalizedBox } from './ekyc/imagePrep';
+import { lastCrop, canAttemptMatch, fallbackConfirmed } from './ekyc/confirm';
+import { embedSelfieCrops } from './ekyc/embedSelfies';
 import type {
   DocType,
   DocumentFields,
@@ -96,10 +102,13 @@ export function App() {
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrWarnings, setOcrWarnings] = useState<string[]>([]);
-  const [cardEmbedding, setCardEmbedding] = useState<Float32Array | null>(null);
+  const cardEmbeddingRef = useRef<Float32Array | null>(null);
   const [selfieCrops, setSelfieCrops] = useState<SelfieCrop[]>([]);
-  const [selfieEmbeddings, setSelfieEmbeddings] = useState<Float32Array[]>([]);
+  // Confirm crops travel with onComplete; we no longer keep a parallel state slot
+  // that raced the completion handler.
+  const selfieEmbeddingsRef = useRef<Float32Array[]>([]);
   const [match, setMatch] = useState<MatchResult | null>(null);
+  const [bestSelfieUrl, setBestSelfieUrl] = useState<string | null>(null);
   const [livenessPayload, setLivenessPayload] = useState<SessionResultPayload | null>(null);
   const [decision, setDecision] = useState<DecisionBreakdown | null>(null);
   const [caseLink, setCaseLink] = useState<string | null>(null);
@@ -126,6 +135,15 @@ export function App() {
   }, []);
 
   useEffect(() => () => stopStream(streamRef.current), []);
+
+  // Pre-warm MediaPipe + ORT while the user is still on landing/upload so the
+  // first camera frame and face match do not pay cold-start latency.
+  useEffect(() => {
+    if (flow !== 'ekyc') return;
+    void getFaceLandmarker().catch(() => {});
+    void getImageFaceLandmarker().catch(() => {});
+    void getEmbedderSession().catch(() => {});
+  }, [flow]);
 
   useEffect(() => {
     if (!sharedId) return;
@@ -215,7 +233,7 @@ export function App() {
     }
   }, [flow]);
 
-  async function onLivenessComplete(p: SessionResultPayload) {
+  async function onLivenessComplete(p: SessionResultPayload, crops: SelfieCrop[] = []) {
     if (flow === 'liveness') {
       setPayload(p);
       setPhase('submitting');
@@ -235,30 +253,34 @@ export function App() {
       return;
     }
 
-    // eKYC path: stash liveness, compute match from selfie embeddings, go to passed.
+    // eKYC path: embed the crops that just finished, then match against the card.
+    // Awaiting here avoids the race where React state still held an empty list.
     setLivenessPayload(p);
-    if (cardEmbedding && selfieEmbeddings.length > 0) {
-      setMatch(bestMatch(cardEmbedding, selfieEmbeddings));
+    setSelfieCrops(crops);
+    const embeds = await embedSelfieCrops(crops);
+    selfieEmbeddingsRef.current = embeds;
+    const card = cardEmbeddingRef.current;
+    if (card && embeds.length > 0) {
+      const result = bestMatch(card, embeds);
+      setMatch(result);
+      // Pair the best selfie crop with the card for the visual match card.
+      if (result) {
+        let bestIdx = 0;
+        let bestScore = -1;
+        for (let i = 0; i < embeds.length; i++) {
+          const s = matchEmbeddings(card, embeds[i]).score;
+          if (s > bestScore) {
+            bestScore = s;
+            bestIdx = i;
+          }
+        }
+        setBestSelfieUrl(crops[bestIdx]?.dataUrl ?? null);
+      }
+    } else {
+      setMatch(null);
+      setBestSelfieUrl(crops[0]?.dataUrl ?? null);
     }
     setEkycStep('passed');
-  }
-
-  async function onSelfies(crops: SelfieCrop[]) {
-    setSelfieCrops(crops);
-    const embeds: Float32Array[] = [];
-    for (const crop of crops) {
-      try {
-        const img = await loadImage(crop.dataUrl);
-        const det = await detectFaceInImage(img);
-        const lms = det.faceLandmarks?.[0];
-        if (!lms || lms.length === 0) continue;
-        const emb = await embedFace(img, lms, img.width, img.height);
-        embeds.push(emb);
-      } catch {
-        /* skip bad crop */
-      }
-    }
-    setSelfieEmbeddings(embeds);
   }
 
   async function onIdReady(
@@ -293,7 +315,7 @@ export function App() {
           const box = faceBoundingBox(lms);
           setIdPortraitUrl(cropNormalizedBox(img, img.width, img.height, box, 224));
           const emb = await embedFace(img, lms, img.width, img.height);
-          setCardEmbedding(emb);
+          cardEmbeddingRef.current = emb;
         }
       } catch {
         /* card face optional until confirm */
@@ -343,33 +365,28 @@ export function App() {
     }
   }
 
-  async function onConfirmComplete(p: SessionResultPayload) {
-    // Confirm mode: need a blink (liveness pass-ish) and match to session selfie.
-    let matched = false;
-    if (selfieEmbeddings.length > 0 && p.verdict !== 'fail') {
-      // Use the last selfie crop from confirm if any; otherwise compare card.
-      const crops = selfieCrops;
-      if (crops.length > 0 && selfieEmbeddings[0]) {
-        matched = true;
-        // Re-check against first session embedding using confirm selfies collected mid-run.
-        try {
-          const last = crops[crops.length - 1];
-          const img = await loadImage(last.dataUrl);
-          const det = await detectFaceInImage(img);
-          const lms = det.faceLandmarks?.[0];
-          if (lms) {
-            const emb = await embedFace(img, lms, img.width, img.height);
-            const m = matchEmbeddings(selfieEmbeddings[0], emb);
-            matched = m.score >= MATCH_ACCEPT;
-          }
-        } catch {
-          matched = p.signals.blink?.status === 'pass';
-        }
-      } else {
-        matched = p.signals.blink?.status === 'pass';
+  async function onConfirmComplete(p: SessionResultPayload, crops: SelfieCrop[] = []) {
+    // Confirm mode: the same person must appear in the 5s confirm shoot and in the
+    // 15s liveness session. Crops arrive with the payload so we never race setState.
+    const confirmCrop = lastCrop(crops);
+    const sessionAnchor = selfieEmbeddingsRef.current[0] ?? null;
+
+    let matched: boolean;
+    if (
+      confirmCrop &&
+      sessionAnchor &&
+      canAttemptMatch({ verdict: p.verdict, confirmCrop, sessionAnchor })
+    ) {
+      try {
+        const embeds = await embedSelfieCrops([confirmCrop]);
+        matched =
+          embeds.length > 0 &&
+          matchEmbeddings(sessionAnchor, embeds[0]).score >= MATCH_ACCEPT;
+      } catch {
+        matched = false;
       }
     } else {
-      matched = p.signals.blink?.status === 'pass' && p.verdict !== 'spoof';
+      matched = fallbackConfirmed(p.verdict, p.signals.blink?.status);
     }
     const breakdown = decide({
       document: {
@@ -391,7 +408,8 @@ export function App() {
       const images: Record<string, string | undefined> = {
         id_full: idDataUrl ?? undefined,
         id_portrait: idPortraitUrl ?? undefined,
-        confirm: selfieCrops[0]?.dataUrl,
+        // The confirm slot is the 5s shoot, not a frame from the liveness session.
+        confirm: confirmCrop?.dataUrl,
       };
       selfieCrops.slice(0, 4).forEach((c, i) => {
         images[`selfie_${i}` as 'selfie_0'] = c.dataUrl;
@@ -521,12 +539,15 @@ export function App() {
           />
         )}
 
+
         {ekycStep === 'fields' && (
           <ReviewFieldsStep
             docType={docType}
             fields={fields}
             loading={ocrLoading}
             ocrError={ocrError}
+            idPreviewUrl={idDataUrl}
+            idPortraitUrl={idPortraitUrl}
             onChange={(next, edited) => {
               setFields(next);
               if (edited) setFieldsEdited(true);
@@ -544,15 +565,21 @@ export function App() {
               stream={stream}
               duration={15}
               sessionId={sessionId}
-              onComplete={(p) => void onLivenessComplete(p)}
+              onComplete={(p, crops) => void onLivenessComplete(p, crops)}
               onAbort={handleAbort}
-              onSelfies={(c) => void onSelfies(c)}
               compact
             />
           </div>
         )}
 
-        {ekycStep === 'passed' && <PassedStep onContinue={() => setEkycStep('confirm')} />}
+        {ekycStep === 'passed' && (
+          <PassedStep
+            onContinue={() => setEkycStep('confirm')}
+            match={match}
+            idPortraitUrl={idPortraitUrl}
+            selfieUrl={bestSelfieUrl}
+          />
+        )}
 
         {ekycStep === 'confirm' && (
           <ConfirmStep onConfirm={() => void beginConfirmCapture()} busy={confirmBusy} />
@@ -566,9 +593,8 @@ export function App() {
               duration={5}
               sessionId={sessionId}
               mode="confirm"
-              onComplete={(p) => void onConfirmComplete(p)}
+              onComplete={(p, crops) => void onConfirmComplete(p, crops)}
               onAbort={handleAbort}
-              onSelfies={(c) => setSelfieCrops((prev) => [...prev, ...c].slice(0, 4))}
               compact
             />
           </div>
@@ -586,13 +612,21 @@ export function App() {
               match={match}
               livenessVerdict={livenessPayload?.verdict ?? null}
               caseLink={caseLink}
+              idPortraitUrl={idPortraitUrl}
+              selfieUrl={bestSelfieUrl}
               onDone={() => {
                 setFlow('landing');
                 setEkycStep('upload');
                 setFields({});
                 setIdDataUrl(null);
+                setIdPortraitUrl(null);
                 setDecision(null);
                 setCaseLink(null);
+                setSelfieCrops([]);
+                selfieEmbeddingsRef.current = [];
+                cardEmbeddingRef.current = null;
+                setMatch(null);
+                setBestSelfieUrl(null);
               }}
             />
           </>

@@ -392,6 +392,30 @@ def delete_case_data(
     con.commit()
 
 
+def mark_expired_media_deleted(
+    con: sqlite3.Connection,
+    *,
+    now: Optional[float] = None,
+) -> int:
+    """Flag cases whose media retention window has elapsed.
+
+    Disk purge removes folders by mtime; this keeps the DB queue consistent so
+    reviewers never open a pending case whose images already 404.
+    """
+    cutoff = (now if now is not None else time.time()) - media_store.retention_days() * 86400
+    cur = con.execute(
+        """
+        UPDATE cases
+        SET media_deleted = 1,
+            status = CASE WHEN status = 'pending_review' THEN 'deleted' ELSE status END
+        WHERE media_deleted = 0 AND created_at < ?
+        """,
+        (cutoff,),
+    )
+    con.commit()
+    return int(cur.rowcount or 0)
+
+
 def list_audit(
     con: sqlite3.Connection,
     *,

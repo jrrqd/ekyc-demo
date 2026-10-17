@@ -101,6 +101,9 @@ def _migrate(con: sqlite3.Connection) -> None:
 def db() -> Iterator[sqlite3.Connection]:
     con = sqlite3.connect(DB_FILE, timeout=10)
     con.row_factory = sqlite3.Row
+    # WAL + NORMAL is safe for this demo and cuts fsync cost on the VPS.
+    con.execute("PRAGMA busy_timeout = 5000")
+    con.execute("PRAGMA synchronous = NORMAL")
     try:
         yield con
     finally:
@@ -114,6 +117,10 @@ def _maybe_purge() -> None:
         return
     _last_purge_at = now
     media_store.purge_expired(now)
+    # Keep SQLite in sync so purged cases do not linger in the pending queue
+    # with broken media links.
+    with db() as con:
+        case_store.mark_expired_media_deleted(con, now=now)
 
 
 def _client_ip(request: Request) -> str:

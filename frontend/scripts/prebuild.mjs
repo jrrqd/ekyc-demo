@@ -2,7 +2,7 @@
 // Pre-build: download MediaPipe FaceLandmarker wasm + model, onnxruntime-web
 // wasm, and the face recognition ONNX into public/liveness/wasm/.
 
-import { createWriteStream, mkdirSync, statSync, existsSync, copyFileSync, readdirSync } from 'node:fs';
+import { createWriteStream, mkdirSync, statSync, existsSync, copyFileSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname as pathDirname } from 'node:path';
@@ -90,7 +90,23 @@ function copyOrtWasm() {
   }
 }
 
+// Directories this script manages. Anything else under public/liveness/wasm/ is
+// a leftover from a reverted approach and must not be copied into dist/.
+const MANAGED_WASM_DIRS = ['models', 'tasks-vision', 'ort'];
+
+function pruneStaleWasmDirs() {
+  if (!existsSync(WASM_DIR)) return;
+  for (const name of readdirSync(WASM_DIR)) {
+    const full = `${WASM_DIR}/${name}`;
+    if (!statSync(full).isDirectory()) continue;
+    if (MANAGED_WASM_DIRS.includes(name)) continue;
+    process.stdout.write(`prune stale wasm dir ${name}\n`);
+    rmSync(full, { recursive: true, force: true });
+  }
+}
+
 async function main() {
+  pruneStaleWasmDirs();
   mkdirSync(`${WASM_DIR}/models`, { recursive: true });
   mkdirSync(`${WASM_DIR}/tasks-vision`, { recursive: true });
 

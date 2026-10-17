@@ -25,13 +25,11 @@ export interface CaptureViewProps {
   stream: MediaStream;
   duration: Duration;
   sessionId: string;
-  onComplete: (payload: SessionResultPayload) => void;
+  onComplete: (payload: SessionResultPayload, selfies: SelfieCrop[]) => void;
   /** Called when the session ends without a verdict (camera lost, user gave up). */
   onAbort?: (reason: string) => void;
   /** Full liveness session, or a short confirm-with-face capture. */
   mode?: 'liveness' | 'confirm';
-  /** Up to 4 frontal selfie crops collected during the measured session. */
-  onSelfies?: (crops: SelfieCrop[]) => void;
   /** Hide the technical signal chips behind a Details toggle. */
   compact?: boolean;
 }
@@ -103,7 +101,6 @@ export function CaptureView({
   onComplete,
   onAbort,
   mode = 'liveness',
-  onSelfies,
   compact = true,
 }: CaptureViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -128,8 +125,6 @@ export function CaptureView({
   // it out of the effect deps so the detection loop is never torn down mid-session.
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
-  const onSelfiesRef = useRef(onSelfies);
-  onSelfiesRef.current = onSelfies;
 
   const effectiveDuration = mode === 'confirm' ? 5 : duration;
 
@@ -147,6 +142,10 @@ export function CaptureView({
   const [capturePhase, setCapturePhase] = useState<CapturePhase>('acquiring');
   const [getReadyLeft, setGetReadyLeft] = useState(0);
   const [showDetails, setShowDetails] = useState(false);
+  /** 0..1 progress for the oval SVG arc (fills in getready, depletes in running). */
+  const [ovalProgress, setOvalProgress] = useState(0);
+  const [challengePulse, setChallengePulse] = useState(0);
+  const satisfiedCountRef = useRef(0);
 
   const cameraBlackRef = useRef(false);
 
@@ -247,19 +246,23 @@ export function CaptureView({
         return;
       }
       const r = runtime.finalize();
-      onSelfiesRef.current?.(selfiesRef.current.slice(0, 4));
-      onCompleteRef.current({
-        sessionId,
-        durationS: effectiveDuration as Duration,
-        startedAtIso: startIsoRef.current,
-        endedAtIso: new Date().toISOString(),
-        score: r.score,
-        verdict: forcedVerdict ?? r.verdict,
-        signals: r.signals,
-        pad: r.pad,
-        challenges: r.challenges,
-        provenance: PROVENANCE,
-      });
+      // Pass crops with the payload so the caller can await embeddings before
+      // matching, instead of racing a separate onSelfies state update.
+      onCompleteRef.current(
+        {
+          sessionId,
+          durationS: effectiveDuration as Duration,
+          startedAtIso: startIsoRef.current,
+          endedAtIso: new Date().toISOString(),
+          score: r.score,
+          verdict: forcedVerdict ?? r.verdict,
+          signals: r.signals,
+          pad: r.pad,
+          challenges: r.challenges,
+          provenance: PROVENANCE,
+        },
+        selfiesRef.current.slice(0, 4),
+      );
     };
 
     // One interval drives both the get-ready countdown and the session timer.
@@ -287,6 +290,8 @@ export function CaptureView({
         if (phaseRef.current === 'getready') {
           const left = Math.max(0, (getReadyUntilRef.current ?? now) - now);
           setGetReadyLeft(left);
+          // Fill the oval arc as the countdown approaches zero.
+          setOvalProgress(1 - left / GET_READY_MS);
           if (left <= 0) {
             // Arm the measured session exactly now, so challenge timing and the
             // score both measure from here.
@@ -295,6 +300,7 @@ export function CaptureView({
             startIsoRef.current = new Date().toISOString();
             phaseRef.current = 'running';
             setCapturePhase('running');
+            setOvalProgress(1);
           }
           return;
         }
@@ -302,6 +308,8 @@ export function CaptureView({
         if (phaseRef.current === 'running' && startMsRef.current !== null) {
           const left = Math.max(0, startMsRef.current + effectiveDuration * 1000 - now);
           setRemainingMs(left);
+          // Deplete the oval arc across the measured session.
+          setOvalProgress(left / (effectiveDuration * 1000));
           if (left <= 0) finish();
         }
       }, 100);
@@ -496,6 +504,10 @@ export function CaptureView({
           : -1;
       const total = out.challenges.length;
       const satisfiedCount = out.challenges.filter((c) => c.satisfied).length;
+      if (satisfiedCount > satisfiedCountRef.current) {
+        satisfiedCountRef.current = satisfiedCount;
+        setChallengePulse((n) => n + 1);
+      }
       const next = activeIndex === -1 ? null : out.challenges[activeIndex];
       const key = next ? `${activeIndex}:${next.prompt}` : `done:${satisfiedCount}`;
       if (key !== lastPromptKey) {
@@ -551,11 +563,27 @@ export function CaptureView({
       <canvas ref={overlayRef} className="overlay" />
       <div className="face-mask" aria-hidden="true" />
       <div className={`face-guide solid ${framingState}`} aria-hidden="true" />
-      <InstructionBanner content={bannerContent} />
+      <OvalProgress progress={ovalProgress} phase={capturePhase} />
+      {challengePulse > 0 && (
+        <div
+          key={challengePulse}
+          className="challenge-pass-ring"
+          aria-hidden="true"
+        />
+      )}
+      <InstructionBanner
+        content={bannerContent}
+        justPassed={challengePulse > 0 && capturePhase === 'running'}
+        pulseKey={challengePulse}
+      />
       <div className="hud-row">
         <div className="hud-left">
           <span className={`phase-chip ${capturePhase}`}>{PHASE_LABEL[capturePhase]}</span>
-          <div className="timer">
+          <div
+            className={
+              capturePhase === 'running' && remainingMs <= 5000 ? 'timer urgent' : 'timer'
+            }
+          >
             {capturePhase === 'running'
               ? `${(remainingMs / 1000).toFixed(1)}s`
               : `${effectiveDuration}s`}
@@ -658,7 +686,15 @@ function computeBannerContent(
   };
 }
 
-function InstructionBanner({ content }: { content: { prompt: string; hint: string; urgent: boolean } }) {
+function InstructionBanner({
+  content,
+  justPassed,
+  pulseKey,
+}: {
+  content: { prompt: string; hint: string; urgent: boolean };
+  justPassed?: boolean;
+  pulseKey?: number;
+}) {
   return (
     // aria-live so each new challenge is announced to screen readers. The
     // prompt is the single most important dynamic content on this screen.
@@ -668,9 +704,61 @@ function InstructionBanner({ content }: { content: { prompt: string; hint: strin
       aria-live="polite"
       aria-atomic="true"
     >
-      <div className="prompt">{content.prompt}</div>
+      <div className="prompt" key={content.prompt}>
+        {content.prompt}
+      </div>
       <div className="hint">{content.hint}</div>
+      {justPassed && pulseKey != null && pulseKey > 0 && (
+        <div className="challenge-pass-pill" key={`pass-${pulseKey}`}>
+          Challenge passed
+        </div>
+      )}
     </div>
+  );
+}
+
+/** SVG ellipse that tracks get-ready fill / session depletion around the face oval. */
+function OvalProgress({
+  progress,
+  phase,
+}: {
+  progress: number;
+  phase: CapturePhase;
+}) {
+  if (phase === 'acquiring') return null;
+  const clamped = Math.max(0, Math.min(1, progress));
+  // Approximate circumference of the guide ellipse (rx=50, ry=62.5 in viewBox).
+  const circ = 355;
+  const offset = circ * (1 - clamped);
+  return (
+    <svg
+      className="oval-progress"
+      viewBox="0 0 100 125"
+      aria-hidden="true"
+    >
+      <ellipse
+        className="oval-progress-track"
+        cx="50"
+        cy="62.5"
+        rx="48"
+        ry="60"
+        fill="none"
+        strokeWidth="2.5"
+        pathLength={circ}
+      />
+      <ellipse
+        className="oval-progress-arc"
+        cx="50"
+        cy="62.5"
+        rx="48"
+        ry="60"
+        fill="none"
+        strokeWidth="2.5"
+        pathLength={circ}
+        strokeDasharray={circ}
+        strokeDashoffset={offset}
+      />
+    </svg>
   );
 }
 

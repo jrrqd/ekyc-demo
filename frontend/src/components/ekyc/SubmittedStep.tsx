@@ -1,17 +1,22 @@
 import type { DecisionBreakdown } from '../../ekyc/decision';
 import type { MatchResult, Verdict } from '../../types';
+import { FaceMatchCard } from './FaceMatchCard';
 
 export function SubmittedStep({
   decision,
   match,
   livenessVerdict,
   caseLink,
+  idPortraitUrl,
+  selfieUrl,
   onDone,
 }: {
   decision: DecisionBreakdown;
   match: MatchResult | null;
   livenessVerdict: Verdict | null;
   caseLink: string | null;
+  idPortraitUrl: string | null;
+  selfieUrl: string | null;
   onDone: () => void;
 }) {
   return (
@@ -29,6 +34,12 @@ export function SubmittedStep({
         These scores are advisory for the reviewer. In a real fail path, the
         final decision is always human.
       </p>
+
+      <FaceMatchCard
+        idPortraitUrl={idPortraitUrl}
+        selfieUrl={selfieUrl}
+        match={match}
+      />
 
       <div className="check-cards">
         <CheckCard

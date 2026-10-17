@@ -18,27 +18,47 @@ export function UploadStep({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
+  const [quality, setQuality] = useState<{ blur: number; glare: number; ok: boolean } | null>(
+    null,
+  );
 
   async function handleFile(file: File | null) {
     if (!file) return;
     setBusy(true);
     setError(null);
     try {
-      const { dataUrl, quality } = await prepareIdImage(file);
-      setPreview(dataUrl);
-      if (!quality.ok) {
+      const prepared = await prepareIdImage(file);
+      setPreview(prepared.dataUrl);
+      setQuality(prepared.quality);
+      if (!prepared.quality.ok) {
         setError(
-          quality.blur < 40
+          prepared.quality.blur < 40
             ? 'The photo looks blurry. Retake it in better light.'
             : 'Too much glare on the card. Tilt it slightly and retake.',
         );
+        // Stay on this step so the user can retake or override.
+        return;
       }
-      onReady(dataUrl, quality);
+      onReady(prepared.dataUrl, prepared.quality);
     } catch {
       setError('Could not read that image. Try another photo.');
+      setPreview(null);
+      setQuality(null);
     } finally {
       setBusy(false);
     }
+  }
+
+  function useAnyway() {
+    if (!preview || !quality) return;
+    onReady(preview, quality);
+  }
+
+  function retake() {
+    setPreview(null);
+    setQuality(null);
+    setError(null);
+    cameraRef.current?.click();
   }
 
   return (
@@ -71,9 +91,11 @@ export function UploadStep({
         className="dropzone"
         role="button"
         tabIndex={0}
-        onClick={() => inputRef.current?.click()}
+        onClick={() => {
+          if (!preview) inputRef.current?.click();
+        }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') inputRef.current?.click();
+          if (!preview && (e.key === 'Enter' || e.key === ' ')) inputRef.current?.click();
         }}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
@@ -120,14 +142,25 @@ export function UploadStep({
         <button type="button" className="ghost" onClick={onBack} disabled={busy}>
           Back
         </button>
-        <button
-          type="button"
-          className="primary"
-          disabled={busy}
-          onClick={() => cameraRef.current?.click()}
-        >
-          {busy ? 'Working…' : 'Take photo'}
-        </button>
+        {preview && quality && !quality.ok ? (
+          <>
+            <button type="button" className="ghost" disabled={busy} onClick={retake}>
+              Retake
+            </button>
+            <button type="button" className="primary" disabled={busy} onClick={useAnyway}>
+              Use photo anyway
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="primary"
+            disabled={busy}
+            onClick={() => cameraRef.current?.click()}
+          >
+            {busy ? 'Working…' : 'Take photo'}
+          </button>
+        )}
       </div>
     </div>
   );

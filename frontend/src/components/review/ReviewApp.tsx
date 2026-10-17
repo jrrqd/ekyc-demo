@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   decideTask,
   deleteReviewCase,
@@ -10,7 +10,13 @@ import {
   reviewMe,
 } from '../../ekyc/reviewApi';
 import { apiCaseMediaUrl } from '../../ekyc/cases';
-import type { AuditEntry, CaseRecord, QueueItem } from '../../types';
+import type {
+  AuditEntry,
+  CaseRecord,
+  PadFinding,
+  QueueItem,
+  SignalResult,
+} from '../../types';
 
 type View = 'queue' | 'case' | 'audit';
 
@@ -169,8 +175,8 @@ export function ReviewApp() {
                       MANUAL REVIEW -{' '}
                       {item.taskKind === 'liveness' ? 'Liveness Check' : 'Card Matching'}
                     </td>
-                    <td>{item.maskedName ?? '—'}</td>
-                    <td>{item.automatedDecision ?? '—'}</td>
+                    <td>{item.maskedName ?? '-'}</td>
+                    <td>{item.automatedDecision ?? '-'}</td>
                     <td>{new Date(item.createdAt * 1000).toLocaleString()}</td>
                   </tr>
                 ))}
@@ -247,6 +253,34 @@ function CaseDetail({
   const task = caseData.tasks?.find((t) => t.taskId === taskId);
   const isLiveness = task?.kind === 'liveness';
   const media = caseData.media ?? [];
+  const reasonRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        if (e.key === 'Escape') {
+          (e.target as HTMLElement).blur();
+        }
+        return;
+      }
+      if (e.key === 'a' || e.key === 'A') {
+        e.preventDefault();
+        onApprove();
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        reasonRef.current?.focus();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onBack();
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onApprove, onBack]);
+
+  const signals = (caseData.signals ?? {}) as Record<string, SignalResult>;
+  const pad = (caseData.pad ?? []) as PadFinding[];
 
   return (
     <div className="case-detail">
@@ -257,6 +291,9 @@ function CaseDetail({
         MANUAL REVIEW - {isLiveness ? 'Liveness Check' : 'Card Matching'}
       </h1>
       <p className="timer-warn">You have {secondsLeft} seconds left.</p>
+      <p className="muted review-shortcuts">
+        Shortcuts: A approve, R focus reject reason, Esc back
+      </p>
 
       <div className="data-card">
         <div className="data-row">
@@ -279,18 +316,82 @@ function CaseDetail({
             <div className="value">
               {caseData.matchScore != null
                 ? `${(caseData.matchScore * 100).toFixed(0)}%`
-                : '—'}
+                : '-'}
             </div>
           </div>
         )}
       </div>
+
+      {!isLiveness && (
+        <div className="review-compare-hero">
+          <h2>Card matching</h2>
+          <div className="review-compare-pair">
+            {(['id_portrait.jpg', 'selfie_0.jpg', 'confirm.jpg'] as const).map((name) =>
+              media.includes(name) ? (
+                <figure key={name}>
+                  <img src={apiCaseMediaUrl(caseData.caseId, name)} alt={name} />
+                  <figcaption>
+                    {name === 'id_portrait.jpg'
+                      ? 'ID portrait'
+                      : name === 'confirm.jpg'
+                        ? 'Confirm'
+                        : 'Selfie'}
+                  </figcaption>
+                </figure>
+              ) : null,
+            )}
+          </div>
+          {caseData.matchScore != null && (
+            <p className="session-meta">
+              Similarity {(caseData.matchScore * 100).toFixed(0)}%
+            </p>
+          )}
+        </div>
+      )}
+
+      {isLiveness && (Object.keys(signals).length > 0 || pad.length > 0) && (
+        <div className="review-telemetry">
+          <h2>Liveness telemetry</h2>
+          {Object.keys(signals).length > 0 && (
+            <div className="data-card">
+              {Object.entries(signals).map(([kind, s]) => (
+                <div className="data-row" key={kind}>
+                  <div className="name">{kind}</div>
+                  <div className="value">
+                    <span className={`status-pill ${s.status}`}>{s.status}</span>
+                    {s.observed}/{s.required}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {pad.length > 0 && (
+            <div className="data-card review-pad-card">
+              {pad.map((f) => (
+                <div className="data-row" key={f.kind}>
+                  <div className="name">{f.kind}</div>
+                  <div className="value">
+                    <span className={`status-pill ${f.fired ? 'fail' : 'pass'}`}>
+                      {f.fired ? 'fired' : 'clear'}
+                    </span>
+                    {f.metric.toFixed(2)} / {f.threshold.toFixed(2)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="media-grid">
         {media
           .filter((n) =>
             isLiveness
               ? n.startsWith('selfie_')
-              : n === 'id_full.jpg' || n === 'id_portrait.jpg' || n.startsWith('selfie_'),
+              : n === 'id_full.jpg' ||
+                n === 'id_portrait.jpg' ||
+                n.startsWith('selfie_') ||
+                n === 'confirm.jpg',
           )
           .map((name) => (
             <figure key={name}>
@@ -302,7 +403,11 @@ function CaseDetail({
 
       <label className="field">
         <span className="field-label">Reject reason (required to reject)</span>
-        <input value={reason} onChange={(e) => onReason(e.target.value)} />
+        <input
+          ref={reasonRef}
+          value={reason}
+          onChange={(e) => onReason(e.target.value)}
+        />
       </label>
 
       <div className="actions-row">
