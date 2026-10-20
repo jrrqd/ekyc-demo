@@ -286,6 +286,7 @@ export function App() {
   async function onIdReady(
     dataUrl: string,
     quality: { blur: number; glare: number; ok: boolean },
+    ocrDataUrl: string,
   ) {
     setIdDataUrl(dataUrl);
     setIdQuality(quality);
@@ -294,7 +295,7 @@ export function App() {
     setEkycStep('fields');
 
     // Fire OCR and card-face embedding in parallel.
-    const ocrPromise = runOcr(docType, dataUrl)
+    const ocrPromise = runOcr(docType, ocrDataUrl)
       .then((res) => {
         setFields(res.fields);
         setOcrWarnings(res.warnings);
@@ -534,7 +535,7 @@ export function App() {
           <UploadStep
             docType={docType}
             onDocType={setDocType}
-            onReady={(url, q) => void onIdReady(url, q)}
+            onReady={(url, q, ocr) => void onIdReady(url, q, ocr)}
             onBack={() => setFlow('landing')}
           />
         )}

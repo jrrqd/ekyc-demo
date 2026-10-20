@@ -2,6 +2,9 @@
 
 export const MAX_EDGE = 1600;
 export const MAX_BYTES = 900_000;
+/** Tighter copy sent only to OCR. A ~900 KB camera photo gets an empty reply. */
+export const OCR_MAX_EDGE = 1024;
+export const OCR_MAX_BYTES = 280_000;
 export const BLUR_MIN = 40;
 export const GLARE_MAX = 0.18;
 
@@ -17,6 +20,36 @@ export async function fileToImageBitmap(file: Blob): Promise<ImageBitmap> {
   return createImageBitmap(file);
 }
 
+/** Longest edge capped at maxEdge, aspect preserved. */
+export function fitWithin(
+  sourceW: number,
+  sourceH: number,
+  maxEdge: number,
+): { width: number; height: number } {
+  const scale = Math.min(1, maxEdge / Math.max(sourceW, sourceH, 1));
+  return {
+    width: Math.max(1, Math.round(sourceW * scale)),
+    height: Math.max(1, Math.round(sourceH * scale)),
+  };
+}
+
+/**
+ * Drop JPEG quality until the data URL is within the byte budget.
+ * `maxBytes` is decoded size; base64 data URLs are about 4/3 of that.
+ */
+export function shrinkDataUrl(
+  encode: (quality: number) => string,
+  maxBytes: number,
+): string {
+  let quality = 0.88;
+  let dataUrl = encode(quality);
+  while (dataUrl.length > maxBytes * 1.37 && quality > 0.45) {
+    quality -= 0.08;
+    dataUrl = encode(quality);
+  }
+  return dataUrl;
+}
+
 export async function downscaleToJpeg(
   source: CanvasImageSource,
   sourceW: number,
@@ -24,22 +57,14 @@ export async function downscaleToJpeg(
   maxEdge = MAX_EDGE,
   maxBytes = MAX_BYTES,
 ): Promise<{ dataUrl: string; width: number; height: number }> {
-  const scale = Math.min(1, maxEdge / Math.max(sourceW, sourceH));
-  const w = Math.max(1, Math.round(sourceW * scale));
-  const h = Math.max(1, Math.round(sourceH * scale));
+  const { width: w, height: h } = fitWithin(sourceW, sourceH, maxEdge);
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
   ctx.drawImage(source, 0, 0, w, h);
 
-  let quality = 0.88;
-  let dataUrl = canvas.toDataURL('image/jpeg', quality);
-  while (dataUrl.length > maxBytes * 1.37 && quality > 0.45) {
-    // data URL base64 is ~4/3 of bytes; leave headroom.
-    quality -= 0.08;
-    dataUrl = canvas.toDataURL('image/jpeg', quality);
-  }
+  const dataUrl = shrinkDataUrl((quality) => canvas.toDataURL('image/jpeg', quality), maxBytes);
   return { dataUrl, width: w, height: h };
 }
 
@@ -82,6 +107,7 @@ export function measureQuality(canvas: HTMLCanvasElement): ImageQuality {
 
 export async function prepareIdImage(file: Blob): Promise<{
   dataUrl: string;
+  ocrDataUrl: string;
   quality: ImageQuality;
   width: number;
   height: number;
@@ -89,6 +115,14 @@ export async function prepareIdImage(file: Blob): Promise<{
   const bmp = await fileToImageBitmap(file);
   try {
     const { dataUrl, width, height } = await downscaleToJpeg(bmp, bmp.width, bmp.height);
+    // Smaller copy for text reading. The full photo stays for match and review.
+    const ocr = await downscaleToJpeg(
+      bmp,
+      bmp.width,
+      bmp.height,
+      OCR_MAX_EDGE,
+      OCR_MAX_BYTES,
+    );
     const canvas = document.createElement('canvas');
     // Measure on a smaller canvas for speed.
     const mw = Math.min(320, width);
@@ -98,7 +132,7 @@ export async function prepareIdImage(file: Blob): Promise<{
     const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
     ctx.drawImage(bmp, 0, 0, mw, mh);
     const quality = measureQuality(canvas);
-    return { dataUrl, quality, width, height };
+    return { dataUrl, ocrDataUrl: ocr.dataUrl, quality, width, height };
   } finally {
     bmp.close();
   }

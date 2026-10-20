@@ -10,7 +10,11 @@ export function UploadStep({
 }: {
   docType: DocType;
   onDocType: (t: DocType) => void;
-  onReady: (dataUrl: string, quality: { blur: number; glare: number; ok: boolean }) => void;
+  onReady: (
+    dataUrl: string,
+    quality: { blur: number; glare: number; ok: boolean },
+    ocrDataUrl: string,
+  ) => void;
   onBack: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -21,6 +25,7 @@ export function UploadStep({
   const [quality, setQuality] = useState<{ blur: number; glare: number; ok: boolean } | null>(
     null,
   );
+  const [ocrPreview, setOcrPreview] = useState<string | null>(null);
 
   async function handleFile(file: File | null) {
     if (!file) return;
@@ -29,6 +34,7 @@ export function UploadStep({
     try {
       const prepared = await prepareIdImage(file);
       setPreview(prepared.dataUrl);
+      setOcrPreview(prepared.ocrDataUrl);
       setQuality(prepared.quality);
       if (!prepared.quality.ok) {
         setError(
@@ -39,10 +45,11 @@ export function UploadStep({
         // Stay on this step so the user can retake or override.
         return;
       }
-      onReady(prepared.dataUrl, prepared.quality);
+      onReady(prepared.dataUrl, prepared.quality, prepared.ocrDataUrl);
     } catch {
       setError('Could not read that image. Try another photo.');
       setPreview(null);
+      setOcrPreview(null);
       setQuality(null);
     } finally {
       setBusy(false);
@@ -50,12 +57,13 @@ export function UploadStep({
   }
 
   function useAnyway() {
-    if (!preview || !quality) return;
-    onReady(preview, quality);
+    if (!preview || !quality || !ocrPreview) return;
+    onReady(preview, quality, ocrPreview);
   }
 
   function retake() {
     setPreview(null);
+    setOcrPreview(null);
     setQuality(null);
     setError(null);
     cameraRef.current?.click();

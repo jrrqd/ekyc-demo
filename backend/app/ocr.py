@@ -19,6 +19,13 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("liveness.ocr")
+# uvicorn only prints its own access log. Attach a handler so OCR lines
+# (including the success line) show up in the service journal.
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(_handler)
+    log.setLevel(logging.INFO)
 
 OCR_MAX_BYTES = 1_500_000
 DATA_URL_RE = re.compile(r"^data:image/(jpeg|jpg|png|webp);base64,", re.I)
