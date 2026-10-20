@@ -117,3 +117,75 @@ def test_ocr_rate_limit(monkeypatch, tmp_path):
     c = TestClient(main.app)
     assert c.post("/api/ocr", json={"docType": "ktp", "image": data_url()}).status_code == 200
     assert c.post("/api/ocr", json={"docType": "ktp", "image": data_url()}).status_code == 429
+
+
+def test_ocr_upstream_failure_returns_generic_502(client, monkeypatch, caplog):
+    import logging
+
+    import app.ocr as ocr_mod
+
+    def boom(*_a, **_k):
+        raise RuntimeError("ocr empty reply")
+
+    monkeypatch.setattr(ocr_mod, "call_minimax_vlm", boom)
+    with caplog.at_level(logging.WARNING, logger="liveness.ocr"):
+        r = client.post("/api/ocr", json={"docType": "ktp", "image": data_url()})
+    assert r.status_code == 502
+    body = r.text
+    assert "MiniMax" not in body and "minimax" not in body.lower()
+    assert r.json()["detail"] == "ocr_unavailable"
+    assert "MiniMax" not in caplog.text and "minimax" not in caplog.text.lower()
+
+
+def test_ocr_timeout_returns_504(client, monkeypatch):
+    import app.ocr as ocr_mod
+
+    def boom(*_a, **_k):
+        raise ocr_mod.OcrTimeoutError("ocr timeout")
+
+    monkeypatch.setattr(ocr_mod, "call_minimax_vlm", boom)
+    r = client.post("/api/ocr", json={"docType": "ktp", "image": data_url()})
+    assert r.status_code == 504
+    assert r.json()["detail"] == "ocr_timeout"
+    assert "MiniMax" not in r.text
+
+
+def test_ocr_retries_empty_then_succeeds(monkeypatch):
+    import app.ocr as ocr_mod
+
+    calls = {"n": 0}
+
+    def fake_once(*_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("ocr empty reply")
+        return json.dumps({"nik": "3273015708900002", "nama": "A", "tanggal_lahir": "01-01-1990"})
+
+    monkeypatch.setattr(ocr_mod, "_call_vlm_once", fake_once)
+    content = ocr_mod.call_minimax_vlm("prompt", data_url())
+    assert calls["n"] == 2
+    assert "3273015708900002" in content
+
+
+def test_ocr_read_timeout_is_retryable(monkeypatch):
+    """A bare TimeoutError from resp.read must become OcrTimeoutError, not a 500."""
+    monkeypatch.setenv("MINIMAX_API_KEY", "sk-test")
+    import app.ocr as ocr_mod
+
+    class FakeResp:
+        def read(self):
+            raise TimeoutError("timed out")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(
+        ocr_mod.urllib.request,
+        "urlopen",
+        lambda *_a, **_k: FakeResp(),
+    )
+    with pytest.raises(ocr_mod.OcrTimeoutError):
+        ocr_mod._call_vlm_once("prompt", data_url(), timeout_s=1.0, attempt=1)

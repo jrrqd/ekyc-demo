@@ -24,7 +24,7 @@ from . import auth as reviewer_auth
 from . import cases as case_store
 from . import media as media_store
 from .env import load_dotenv
-from .ocr import OCR_MAX_BYTES, run_ocr
+from .ocr import OCR_MAX_BYTES, OcrTimeoutError, run_ocr
 from .rate_limit import RateLimiter
 
 BASE = Path(__file__).parent.resolve()
@@ -360,12 +360,16 @@ def ocr(req: OcrRequest, request: Request) -> dict[str, Any]:
     try:
         return run_ocr(req.docType, req.image)
     except ValueError as e:
+        # Validation messages are ours (image format / size); safe to surface.
         raise HTTPException(status_code=422, detail=str(e)) from e
+    except OcrTimeoutError:
+        raise HTTPException(status_code=504, detail="ocr_timeout") from None
     except RuntimeError as e:
         msg = str(e)
         if "not configured" in msg:
-            raise HTTPException(status_code=503, detail=msg) from e
-        raise HTTPException(status_code=502, detail=msg) from e
+            raise HTTPException(status_code=503, detail="OCR not configured") from e
+        # Never forward upstream wording to the client.
+        raise HTTPException(status_code=502, detail="ocr_unavailable") from e
 
 
 # --------------------------------------------------------------------------

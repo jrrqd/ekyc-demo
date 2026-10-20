@@ -1,18 +1,36 @@
-"""MiniMax coding_plan/vlm OCR proxy. Images never hit disk."""
+"""OCR proxy via coding_plan/vlm. Images never hit disk.
+
+Provider-facing details stay in logs only. Exception messages and HTTP detail
+codes use generic wording so a leaked error cannot name the upstream vendor.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import socket
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+log = logging.getLogger("liveness.ocr")
+
 OCR_MAX_BYTES = 1_500_000
 DATA_URL_RE = re.compile(r"^data:image/(jpeg|jpg|png|webp);base64,", re.I)
+# Strip vendor tokens from anything that might leave this module.
+_VENDOR_RE = re.compile(r"minimax", re.I)
+# Two attempts at ~25s each stay under nginx's default 60s proxy_read_timeout.
+OCR_ATTEMPT_TIMEOUT_S = 25.0
+OCR_MAX_ATTEMPTS = 2
+
+
+class OcrTimeoutError(RuntimeError):
+    """Raised when every attempt timed out. Mapped to HTTP 504 by the route."""
 
 
 class KtpFields(BaseModel):
@@ -71,6 +89,11 @@ def _api_key() -> str:
     return os.environ.get("MINIMAX_API_KEY", "").strip()
 
 
+def _scrub(text: str) -> str:
+    """Remove vendor tokens from strings that may leave this module."""
+    return _VENDOR_RE.sub("upstream", text)
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
     """Pull the first JSON object out of a model reply that may wrap it."""
     text = text.strip()
@@ -93,16 +116,33 @@ def extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
-def call_minimax_vlm(prompt: str, image_data_url: str, timeout_s: float = 60.0) -> str:
+def _is_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, OcrTimeoutError):
+        return True
+    msg = str(exc).lower()
+    if "empty reply" in msg or "timeout" in msg or "unreachable" in msg:
+        return True
+    if "http 5" in msg:
+        return True
+    return False
+
+
+def _call_vlm_once(
+    prompt: str,
+    image_data_url: str,
+    *,
+    timeout_s: float,
+    attempt: int,
+) -> str:
     key = _api_key()
     if not key:
-        raise RuntimeError("MINIMAX_API_KEY is not configured")
+        raise RuntimeError("OCR not configured")
 
     if not DATA_URL_RE.match(image_data_url):
         raise ValueError("image must be a data:image/(jpeg|png|webp);base64 URL")
 
-    # Cap payload size before we spend a network call.
-    if len(image_data_url.encode("utf-8")) > OCR_MAX_BYTES:
+    image_bytes = len(image_data_url.encode("utf-8"))
+    if image_bytes > OCR_MAX_BYTES:
         raise ValueError("image exceeds size limit")
 
     body = json.dumps({"prompt": prompt, "image_url": image_data_url}).encode("utf-8")
@@ -116,26 +156,121 @@ def call_minimax_vlm(prompt: str, image_data_url: str, timeout_s: float = 60.0) 
         },
         method="POST",
     )
+
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
+            # read() can raise TimeoutError independently of URLError.
+            payload = resp.read().decode("utf-8")
+            raw = json.loads(payload)
     except urllib.error.HTTPError as e:
+        elapsed = time.monotonic() - started
         detail = e.read()[:400].decode("utf-8", errors="replace")
-        raise RuntimeError(f"MiniMax HTTP {e.code}: {detail}") from e
+        log.warning(
+            "OCR upstream HTTP %s attempt=%s elapsed=%.2fs size=%s body=%s",
+            e.code,
+            attempt,
+            elapsed,
+            image_bytes,
+            _scrub(detail)[:300],
+        )
+        if e.code >= 500:
+            raise RuntimeError(f"ocr HTTP {e.code}") from e
+        raise RuntimeError(f"ocr HTTP {e.code}") from e
+    except (TimeoutError, socket.timeout) as e:
+        elapsed = time.monotonic() - started
+        log.warning(
+            "OCR upstream timeout attempt=%s elapsed=%.2fs size=%s",
+            attempt,
+            elapsed,
+            image_bytes,
+        )
+        raise OcrTimeoutError("ocr timeout") from e
     except urllib.error.URLError as e:
-        raise RuntimeError(f"MiniMax unreachable: {e.reason}") from e
+        elapsed = time.monotonic() - started
+        reason = _scrub(str(e.reason))
+        # urlopen may wrap a timeout as URLError(reason=timeout(...)).
+        if isinstance(e.reason, (TimeoutError, socket.timeout)) or "timed out" in reason.lower():
+            log.warning(
+                "OCR upstream timeout attempt=%s elapsed=%.2fs size=%s reason=%s",
+                attempt,
+                elapsed,
+                image_bytes,
+                reason[:200],
+            )
+            raise OcrTimeoutError("ocr timeout") from e
+        log.warning(
+            "OCR upstream unreachable attempt=%s elapsed=%.2fs size=%s reason=%s",
+            attempt,
+            elapsed,
+            image_bytes,
+            reason[:200],
+        )
+        raise RuntimeError("ocr unreachable") from e
 
+    elapsed = time.monotonic() - started
     base = raw.get("base_resp") if isinstance(raw, dict) else None
     if isinstance(base, dict):
         code = base.get("status_code", -1)
         if code != 0:
-            msg = base.get("status_msg", "")
-            raise RuntimeError(f"MiniMax error {code}: {msg}")
+            msg = _scrub(str(base.get("status_msg", "")))
+            log.warning(
+                "OCR upstream base_resp code=%s msg=%s attempt=%s elapsed=%.2fs size=%s",
+                code,
+                msg[:200],
+                attempt,
+                elapsed,
+                image_bytes,
+            )
+            raise RuntimeError(f"ocr error {code}")
 
     content = raw.get("content") if isinstance(raw, dict) else None
     if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("MiniMax returned empty content")
+        snippet = _scrub(json.dumps(raw)[:300]) if isinstance(raw, dict) else ""
+        log.warning(
+            "OCR upstream empty reply attempt=%s elapsed=%.2fs size=%s reply=%s",
+            attempt,
+            elapsed,
+            image_bytes,
+            snippet,
+        )
+        raise RuntimeError("ocr empty reply")
+
+    log.info(
+        "OCR upstream ok attempt=%s elapsed=%.2fs size=%s",
+        attempt,
+        elapsed,
+        image_bytes,
+    )
     return content
+
+
+def call_minimax_vlm(
+    prompt: str,
+    image_data_url: str,
+    timeout_s: float = OCR_ATTEMPT_TIMEOUT_S,
+) -> str:
+    """Call the VLM with one retry on empty reply, timeout, or 5xx.
+
+    The public name is kept for existing monkeypatches in tests.
+    """
+    last: BaseException | None = None
+    for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
+        try:
+            return _call_vlm_once(
+                prompt,
+                image_data_url,
+                timeout_s=timeout_s,
+                attempt=attempt,
+            )
+        except (OcrTimeoutError, RuntimeError) as e:
+            last = e
+            if attempt < OCR_MAX_ATTEMPTS and _is_retryable(e):
+                log.info("OCR upstream retrying after: %s", _scrub(str(e)))
+                continue
+            raise
+    assert last is not None
+    raise last
 
 
 def run_ocr(doc_type: str, image_data_url: str) -> dict[str, Any]:

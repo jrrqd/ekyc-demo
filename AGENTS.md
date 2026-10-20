@@ -338,8 +338,8 @@ Open http://localhost:5173/liveness/ (the Vite `base`). The `predev` hook downlo
 
 ### Tests
 ```bash
-cd frontend && npx vitest run      # 83 tests (signals, framing/oval, ekyc docs/decision/confirm/embed, face match/align, routing)
-cd backend  && python -m pytest    # 38 tests: sessions, OCR mock, cases/review, auth, media, migration, rate limit, purge sync
+cd frontend && npx vitest run      # 86 tests (signals, framing/oval, ekyc docs/decision/confirm/embed/ocr, face match/align, routing)
+cd backend  && python -m pytest    # 42 tests: sessions, OCR mock/retry/timeout, cases/review, auth, media, migration, rate limit, purge sync
 ```
 
 ### Production build
@@ -454,12 +454,12 @@ and re-check any number you quote from this file against the code.
 ```bash
 cd frontend
 npx tsc -b --noEmit          # 0 errors required (strict + noUnusedLocals)
-npx vitest run               # 83 tests
+npx vitest run               # 86 tests
 npx vite build               # dist/assets/*.js + dist/liveness/wasm/ (MediaPipe + ORT + face model)
 
 cd ../backend
 . .venv/bin/activate
-python -m pytest tests -q    # 38 tests
+python -m pytest tests -q    # 42 tests
 ```
 
 Spot-checks that catch the mistakes this codebase is prone to:
