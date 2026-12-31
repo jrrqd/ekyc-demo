@@ -1,26 +1,23 @@
-"""OCR proxy via coding_plan/vlm. Images never hit disk.
+"""Local OCR via Tesseract 5 (ind+eng) with deterministic KTP & PhilSys parsers.
 
-Provider-facing details stay in logs only. Exception messages and HTTP detail
-codes use generic wording so a leaked error cannot name the upstream vendor.
+Images are piped directly to Tesseract over stdin and never hit disk.
+No external LLM or API key is required.
 """
 
 from __future__ import annotations
 
-import json
+import base64
 import logging
 import os
 import re
-import socket
+import shutil
+import subprocess
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("liveness.ocr")
-# uvicorn only prints its own access log. Attach a handler so OCR lines
-# (including the success line) show up in the service journal.
 if not log.handlers:
     _handler = logging.StreamHandler()
     _handler.setFormatter(logging.Formatter("%(message)s"))
@@ -29,15 +26,11 @@ if not log.handlers:
 
 OCR_MAX_BYTES = 1_500_000
 DATA_URL_RE = re.compile(r"^data:image/(jpeg|jpg|png|webp);base64,", re.I)
-# Strip vendor tokens from anything that might leave this module.
-_VENDOR_RE = re.compile(r"minimax", re.I)
-# Two attempts at ~25s each stay under nginx's default 60s proxy_read_timeout.
-OCR_ATTEMPT_TIMEOUT_S = 25.0
-OCR_MAX_ATTEMPTS = 2
+OCR_TIMEOUT_S = float(os.environ.get("OCR_TIMEOUT_S", "20"))
 
 
 class OcrTimeoutError(RuntimeError):
-    """Raised when every attempt timed out. Mapped to HTTP 504 by the route."""
+    """Raised when Tesseract times out. Mapped to HTTP 504 by the route."""
 
 
 class KtpFields(BaseModel):
@@ -70,236 +63,451 @@ class PhilsysFields(BaseModel):
     marital_status: Optional[str] = Field(None, max_length=40)
 
 
-KTP_PROMPT = (
-    "You are an OCR engine for Indonesian KTP identity cards. "
-    "Return ONLY a JSON object with keys: nik, nama, tempat_lahir, "
-    "tanggal_lahir (DD-MM-YYYY), jenis_kelamin, alamat, rt_rw, kel_desa, "
-    "kecamatan, agama, status_perkawinan, pekerjaan, kewarganegaraan, "
-    "berlaku_hingga, provinsi, kota. Use null for unreadable fields. "
-    "No markdown fences, no commentary."
-)
-
-PHILSYS_PROMPT = (
-    "You are an OCR engine for Philippine PhilSys National ID cards. "
-    "Return ONLY a JSON object with keys: pcn, full_name, date_of_birth "
-    "(YYYY-MM-DD or DD-MM-YYYY), sex, address, nationality, blood_type, "
-    "marital_status. Use null for unreadable fields. "
-    "No markdown fences, no commentary."
-)
+def _tesseract_bin() -> str:
+    return os.environ.get("TESSERACT_BIN", "tesseract").strip() or "tesseract"
 
 
-def _api_host() -> str:
-    return os.environ.get("MINIMAX_API_HOST", "https://api.minimax.io").rstrip("/")
+def _tesseract_lang() -> str:
+    return os.environ.get("OCR_LANG", "ind+eng").strip() or "ind+eng"
 
 
-def _api_key() -> str:
-    return os.environ.get("MINIMAX_API_KEY", "").strip()
+def _tesseract_psm() -> str:
+    return os.environ.get("OCR_PSM", "6").strip() or "6"
 
 
-def _scrub(text: str) -> str:
-    """Remove vendor tokens from strings that may leave this module."""
-    return _VENDOR_RE.sub("upstream", text)
+def is_ocr_configured() -> bool:
+    """Return True when the Tesseract binary is available on PATH or configured path."""
+    return shutil.which(_tesseract_bin()) is not None
 
 
-def extract_json_object(text: str) -> dict[str, Any]:
-    """Pull the first JSON object out of a model reply that may wrap it."""
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end <= start:
-        raise ValueError("no JSON object in model response")
-    parsed = json.loads(text[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("model response is not an object")
-    return parsed
-
-
-def _is_retryable(exc: BaseException) -> bool:
-    if isinstance(exc, OcrTimeoutError):
-        return True
-    msg = str(exc).lower()
-    if "empty reply" in msg or "timeout" in msg or "unreachable" in msg:
-        return True
-    if "http 5" in msg:
-        return True
-    return False
-
-
-def _call_vlm_once(
-    prompt: str,
-    image_data_url: str,
-    *,
-    timeout_s: float,
-    attempt: int,
-) -> str:
-    key = _api_key()
-    if not key:
-        raise RuntimeError("OCR not configured")
-
+def decode_data_url(image_data_url: str) -> bytes:
     if not DATA_URL_RE.match(image_data_url):
         raise ValueError("image must be a data:image/(jpeg|png|webp);base64 URL")
-
-    image_bytes = len(image_data_url.encode("utf-8"))
-    if image_bytes > OCR_MAX_BYTES:
+    if len(image_data_url.encode("utf-8")) > OCR_MAX_BYTES:
         raise ValueError("image exceeds size limit")
+    b64 = image_data_url.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception as e:
+        raise ValueError("invalid base64 image payload") from e
+    if not raw:
+        raise ValueError("empty image payload")
+    return raw
 
-    body = json.dumps({"prompt": prompt, "image_url": image_data_url}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{_api_host()}/v1/coding_plan/vlm",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "MM-API-Source": "ekyc-demo",
-        },
-        method="POST",
-    )
 
+def run_tesseract(
+    image_bytes: bytes,
+    *,
+    lang: Optional[str] = None,
+    psm: Optional[str] = None,
+    timeout_s: float = OCR_TIMEOUT_S,
+) -> str:
+    """Run Tesseract over stdin/stdout so ID images never touch disk."""
+    binary = _tesseract_bin()
+    if shutil.which(binary) is None:
+        raise RuntimeError("OCR not configured")
+
+    cmd = [
+        binary,
+        "stdin",
+        "stdout",
+        "-l",
+        lang or _tesseract_lang(),
+        "--psm",
+        psm or _tesseract_psm(),
+    ]
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            # read() can raise TimeoutError independently of URLError.
-            payload = resp.read().decode("utf-8")
-            raw = json.loads(payload)
-    except urllib.error.HTTPError as e:
-        elapsed = time.monotonic() - started
-        detail = e.read()[:400].decode("utf-8", errors="replace")
-        log.warning(
-            "OCR upstream HTTP %s attempt=%s elapsed=%.2fs size=%s body=%s",
-            e.code,
-            attempt,
-            elapsed,
-            image_bytes,
-            _scrub(detail)[:300],
+        proc = subprocess.run(
+            cmd,
+            input=image_bytes,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
         )
-        if e.code >= 500:
-            raise RuntimeError(f"ocr HTTP {e.code}") from e
-        raise RuntimeError(f"ocr HTTP {e.code}") from e
-    except (TimeoutError, socket.timeout) as e:
+    except FileNotFoundError as e:
+        raise RuntimeError("OCR not configured") from e
+    except subprocess.TimeoutExpired as e:
         elapsed = time.monotonic() - started
-        log.warning(
-            "OCR upstream timeout attempt=%s elapsed=%.2fs size=%s",
-            attempt,
-            elapsed,
-            image_bytes,
-        )
+        log.warning("OCR timeout elapsed=%.2fs size=%s", elapsed, len(image_bytes))
         raise OcrTimeoutError("ocr timeout") from e
-    except urllib.error.URLError as e:
-        elapsed = time.monotonic() - started
-        reason = _scrub(str(e.reason))
-        # urlopen may wrap a timeout as URLError(reason=timeout(...)).
-        if isinstance(e.reason, (TimeoutError, socket.timeout)) or "timed out" in reason.lower():
-            log.warning(
-                "OCR upstream timeout attempt=%s elapsed=%.2fs size=%s reason=%s",
-                attempt,
-                elapsed,
-                image_bytes,
-                reason[:200],
-            )
-            raise OcrTimeoutError("ocr timeout") from e
-        log.warning(
-            "OCR upstream unreachable attempt=%s elapsed=%.2fs size=%s reason=%s",
-            attempt,
-            elapsed,
-            image_bytes,
-            reason[:200],
-        )
-        raise RuntimeError("ocr unreachable") from e
 
     elapsed = time.monotonic() - started
-    base = raw.get("base_resp") if isinstance(raw, dict) else None
-    if isinstance(base, dict):
-        code = base.get("status_code", -1)
-        if code != 0:
-            msg = _scrub(str(base.get("status_msg", "")))
-            log.warning(
-                "OCR upstream base_resp code=%s msg=%s attempt=%s elapsed=%.2fs size=%s",
-                code,
-                msg[:200],
-                attempt,
-                elapsed,
-                image_bytes,
-            )
-            raise RuntimeError(f"ocr error {code}")
-
-    content = raw.get("content") if isinstance(raw, dict) else None
-    if not isinstance(content, str) or not content.strip():
-        snippet = _scrub(json.dumps(raw)[:300]) if isinstance(raw, dict) else ""
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
         log.warning(
-            "OCR upstream empty reply attempt=%s elapsed=%.2fs size=%s reply=%s",
-            attempt,
+            "OCR failed rc=%s elapsed=%.2fs size=%s err=%s",
+            proc.returncode,
             elapsed,
-            image_bytes,
-            snippet,
+            len(image_bytes),
+            err[:200],
         )
-        raise RuntimeError("ocr empty reply")
+        raise RuntimeError("ocr failed")
 
+    text = proc.stdout.decode("utf-8", errors="replace")
     log.info(
-        "OCR upstream ok attempt=%s elapsed=%.2fs size=%s",
-        attempt,
+        "OCR ok elapsed=%.2fs size=%s chars=%s",
         elapsed,
-        image_bytes,
+        len(image_bytes),
+        len(text),
     )
-    return content
+    return text
 
 
-def call_minimax_vlm(
-    prompt: str,
-    image_data_url: str,
-    timeout_s: float = OCR_ATTEMPT_TIMEOUT_S,
-) -> str:
-    """Call the VLM with one retry on empty reply, timeout, or 5xx.
+# --------------------------------------------------------------------------
+# Deterministic parsers
+# --------------------------------------------------------------------------
+_DIGIT_FIX = str.maketrans(
+    {
+        "O": "0",
+        "o": "0",
+        "Q": "0",
+        "D": "0",
+        "I": "1",
+        "l": "1",
+        "|": "1",
+        "!": "1",
+        "Z": "2",
+        "z": "2",
+        "S": "5",
+        "s": "5",
+        "G": "6",
+        "B": "8",
+        "b": "6",
+    }
+)
 
-    The public name is kept for existing monkeypatches in tests.
-    """
-    last: BaseException | None = None
-    for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
-        try:
-            return _call_vlm_once(
-                prompt,
-                image_data_url,
-                timeout_s=timeout_s,
-                attempt=attempt,
-            )
-        except (OcrTimeoutError, RuntimeError) as e:
-            last = e
-            if attempt < OCR_MAX_ATTEMPTS and _is_retryable(e):
-                log.info("OCR upstream retrying after: %s", _scrub(str(e)))
+_DATE_RE = re.compile(r"\b(\d{1,2})\s*[-/\.]\s*(\d{1,2})\s*[-/\.]\s*(\d{4})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4})\s*[-/\.]\s*(\d{1,2})\s*[-/\.]\s*(\d{1,2})\b")
+_MONTH_MAP = {
+    "JANUARY": "01",
+    "JAN": "01",
+    "FEBRUARY": "02",
+    "FEB": "02",
+    "MARCH": "03",
+    "MAR": "03",
+    "APRIL": "04",
+    "APR": "04",
+    "MAY": "05",
+    "JUNE": "06",
+    "JUN": "06",
+    "JULY": "07",
+    "JUL": "07",
+    "AUGUST": "08",
+    "AUG": "08",
+    "SEPTEMBER": "09",
+    "SEP": "09",
+    "SEPT": "09",
+    "OCTOBER": "10",
+    "OCT": "10",
+    "NOVEMBER": "11",
+    "NOV": "11",
+    "DECEMBER": "12",
+    "DEC": "12",
+}
+_MONTH_NAME_RE = re.compile(
+    r"\b("
+    + "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+    + r")\.?\s+(\d{1,2}),?\s+(\d{4})\b",
+    re.I,
+)
+
+
+def _clean_val(val: Optional[str]) -> Optional[str]:
+    if val is None:
+        return None
+    s = re.sub(r"^[\s:;=\-\.\|]+", "", val)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or None
+
+
+def _normalize_nik(raw: str) -> Optional[str]:
+    candidate = raw.translate(_DIGIT_FIX)
+    digits = re.sub(r"\D", "", candidate)
+    if len(digits) == 16:
+        return digits
+    m = re.search(r"\d{16}", digits)
+    return m.group(0) if m else (digits[:16] if len(digits) >= 12 else None)
+
+
+def _extract_after_label(line: str, pattern: str) -> Optional[str]:
+    m = re.search(pattern, line, re.I)
+    if not m:
+        return None
+    return _clean_val(line[m.end() :])
+
+
+def parse_ktp_text(text: str) -> dict[str, Optional[str]]:
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln]
+
+    out: dict[str, Optional[str]] = {k: None for k in KtpFields.model_fields}
+
+    for ln in lines:
+        upper = ln.upper()
+
+        if not out["provinsi"]:
+            m = re.search(r"\bPROVINSI\s+(.+)$", ln, re.I)
+            if m:
+                out["provinsi"] = _clean_val(m.group(1))
                 continue
-            raise
-    assert last is not None
-    raise last
+
+        if not out["kota"]:
+            m = re.search(r"\b((?:KOTA|KABUPATEN)\s+.+)$", ln, re.I)
+            if m:
+                out["kota"] = _clean_val(m.group(1))
+                continue
+
+        if not out["nik"] and re.search(r"\bN[I1l\|]K\b", upper):
+            raw = _extract_after_label(ln, r"\bN[I1l\|]K\b\s*[:;=\-\.]?")
+            if raw:
+                nik = _normalize_nik(raw)
+                if nik:
+                    out["nik"] = nik
+            continue
+
+        if not out["nama"] and re.search(r"\bNAMA\b", upper):
+            out["nama"] = _extract_after_label(ln, r"\bNAMA\b\s*[:;=\-\.]?")
+            continue
+
+        if not out["tanggal_lahir"] and re.search(r"TEMPAT|TGL\.?\s*LAHIR", upper):
+            raw = _extract_after_label(
+                ln, r"(?:TEMPAT\s*[/,\s]*)?TGL\.?\s*LAHIR\s*[:;=\-\.]?"
+            )
+            if raw:
+                dm = _DATE_RE.search(raw)
+                if dm:
+                    dd, mm, yyyy = dm.group(1).zfill(2), dm.group(2).zfill(2), dm.group(3)
+                    out["tanggal_lahir"] = f"{dd}-{mm}-{yyyy}"
+                    place = raw[: dm.start()].rstrip(" ,.;:-")
+                    out["tempat_lahir"] = _clean_val(place)
+                elif "," in raw:
+                    parts = raw.split(",", 1)
+                    out["tempat_lahir"] = _clean_val(parts[0])
+                    out["tanggal_lahir"] = _clean_val(parts[1])
+                else:
+                    out["tempat_lahir"] = _clean_val(raw)
+            continue
+
+        if not out["jenis_kelamin"] and re.search(r"JENIS\s*KELAM|KELAMIN", upper):
+            raw = _extract_after_label(ln, r"(?:JENIS\s*)?KELAM[I1l]N\s*[:;=\-\.]?")
+            if raw:
+                # Strip trailing Gol. Darah segment on the same line.
+                raw_no_blood = re.split(r"\bGOL\.?\s*DARAH\b", raw, flags=re.I)[0]
+                ru = raw_no_blood.upper()
+                if "PEREMPUAN" in ru or re.search(r"\bPR\b", ru):
+                    out["jenis_kelamin"] = "PEREMPUAN"
+                elif re.search(r"LAKI", ru):
+                    out["jenis_kelamin"] = "LAKI-LAKI"
+                else:
+                    out["jenis_kelamin"] = _clean_val(raw_no_blood)
+            continue
+
+        if not out["rt_rw"] and re.search(r"RT\s*[/\\|]\s*RW|RTRW", upper):
+            raw = _extract_after_label(ln, r"RT\s*[/\\|]?\s*RW\s*[:;=\-\.]?")
+            if raw:
+                m = re.search(r"([0-9OoIl]{1,3})\s*[/\\|\s\-]\s*([0-9OoIl]{1,3})", raw)
+                if m:
+                    rt = re.sub(r"\D", "", m.group(1).translate(_DIGIT_FIX)).zfill(3)
+                    rw = re.sub(r"\D", "", m.group(2).translate(_DIGIT_FIX)).zfill(3)
+                    out["rt_rw"] = f"{rt}/{rw}"
+                else:
+                    out["rt_rw"] = _clean_val(raw)
+            continue
+
+        if not out["alamat"] and re.search(r"\bALAMAT\b", upper):
+            out["alamat"] = _extract_after_label(ln, r"\bALAMAT\b\s*[:;=\-\.]?")
+            continue
+
+        if not out["kel_desa"] and re.search(r"KEL\s*[/\\|]\s*DESA|\bDESA\b", upper):
+            out["kel_desa"] = _extract_after_label(
+                ln, r"(?:KEL\.?\s*[/\\|]\s*DESA|DESA)\s*[:;=\-\.]?"
+            )
+            continue
+
+        if not out["kecamatan"] and re.search(r"\bKECAMATAN\b|\bKEC\.?\b", upper):
+            out["kecamatan"] = _extract_after_label(
+                ln, r"(?:KECAMATAN|KEC\.?)\s*[:;=\-\.]?"
+            )
+            continue
+
+        if not out["agama"] and re.search(r"\bAGAMA\b", upper):
+            out["agama"] = _extract_after_label(ln, r"\bAGAMA\b\s*[:;=\-\.]?")
+            continue
+
+        if not out["status_perkawinan"] and re.search(
+            r"STATUS\s*PERKAWINAN|\bPERKAWINAN\b", upper
+        ):
+            raw = _extract_after_label(
+                ln, r"(?:STATUS\s*)?PERKAWINAN\s*[:;=\-\.]?"
+            )
+            if raw:
+                ru = raw.upper()
+                if "BELUM KAWIN" in ru:
+                    out["status_perkawinan"] = "BELUM KAWIN"
+                elif "CERAI HIDUP" in ru:
+                    out["status_perkawinan"] = "CERAI HIDUP"
+                elif "CERAI MATI" in ru:
+                    out["status_perkawinan"] = "CERAI MATI"
+                elif "KAWIN" in ru:
+                    out["status_perkawinan"] = "KAWIN"
+                else:
+                    out["status_perkawinan"] = raw
+            continue
+
+        if not out["pekerjaan"] and re.search(r"\bPEKERJAAN\b", upper):
+            out["pekerjaan"] = _extract_after_label(ln, r"\bPEKERJAAN\b\s*[:;=\-\.]?")
+            continue
+
+        if not out["kewarganegaraan"] and re.search(r"KEWARGANEGARAAN", upper):
+            raw = _extract_after_label(ln, r"KEWARGANEGARAAN\s*[:;=\-\.]?")
+            if raw:
+                out["kewarganegaraan"] = "WNI" if "WNI" in raw.upper() else _clean_val(raw)
+            continue
+
+        if not out["berlaku_hingga"] and re.search(r"BERLAKU\s*HINGGA", upper):
+            raw = _extract_after_label(ln, r"BERLAKU\s*HINGGA\s*[:;=\-\.]?")
+            if raw:
+                if "SEUMUR" in raw.upper() or "HIDUP" in raw.upper():
+                    out["berlaku_hingga"] = "SEUMUR HIDUP"
+                else:
+                    out["berlaku_hingga"] = _clean_val(raw)
+            continue
+
+    # Fallback: if NIK label was missed, scan for a standalone 16-digit run.
+    if not out["nik"]:
+        for ln in lines:
+            translated = ln.translate(_DIGIT_FIX)
+            m = re.search(r"\b(\d{16})\b", translated)
+            if m:
+                out["nik"] = m.group(1)
+                break
+
+    return out
+
+
+def parse_philsys_text(text: str) -> dict[str, Optional[str]]:
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if ln]
+
+    out: dict[str, Optional[str]] = {k: None for k in PhilsysFields.model_fields}
+
+    last_name: Optional[str] = None
+    given_names: Optional[str] = None
+    middle_name: Optional[str] = None
+
+    for idx, ln in enumerate(lines):
+        upper = ln.upper()
+        next_ln = lines[idx + 1] if idx + 1 < len(lines) else None
+
+        if not out["pcn"]:
+            m = re.search(r"\b(\d{4}[-\s]\d{4}[-\s]\d{4}[-\s]\d{4})\b", ln)
+            if not m:
+                m = re.search(r"\b(\d{12,16})\b", ln.translate(_DIGIT_FIX))
+            if m:
+                out["pcn"] = re.sub(r"\s+", "-", m.group(1).strip())
+
+        if "FULL NAME" in upper and not out["full_name"]:
+            val = _extract_after_label(ln, r"FULL\s*NAME\s*[:;]?")
+            out["full_name"] = val or _clean_val(next_ln)
+            continue
+
+        if ("APELYIDO" in upper or "LAST NAME" in upper) and not last_name:
+            val = _extract_after_label(ln, r"(?:APELYIDO\s*/\s*)?LAST\s*NAME\s*[:;]?")
+            last_name = val or _clean_val(next_ln)
+            continue
+
+        if ("MGA PANGALAN" in upper or "GIVEN NAME" in upper) and not given_names:
+            val = _extract_after_label(
+                ln, r"(?:MGA\s*PANGALAN\s*/\s*)?GIVEN\s*NAMES?\s*[:;]?"
+            )
+            given_names = val or _clean_val(next_ln)
+            continue
+
+        if ("GITNANG" in upper or "MIDDLE NAME" in upper) and not middle_name:
+            val = _extract_after_label(
+                ln, r"(?:GITNANG\s*APELYIDO\s*/\s*)?MIDDLE\s*NAME\s*[:;]?"
+            )
+            middle_name = val or _clean_val(next_ln)
+            continue
+
+        if not out["date_of_birth"] and ("DATE OF BIRTH" in upper or "KAPANGANAKAN" in upper):
+            raw = _extract_after_label(
+                ln, r"(?:PETSA\s*NG\s*KAPANGANAKAN\s*/\s*)?DATE\s*OF\s*BIRTH\s*[:;]?"
+            ) or (next_ln or "")
+            mm = _MONTH_NAME_RE.search(raw)
+            if mm:
+                mon = _MONTH_MAP[mm.group(1).upper().rstrip(".")]
+                dd = mm.group(2).zfill(2)
+                yyyy = mm.group(3)
+                out["date_of_birth"] = f"{yyyy}-{mon}-{dd}"
+            else:
+                dm = _ISO_DATE_RE.search(raw)
+                if dm:
+                    out["date_of_birth"] = (
+                        f"{dm.group(1)}-{dm.group(2).zfill(2)}-{dm.group(3).zfill(2)}"
+                    )
+                else:
+                    dm2 = _DATE_RE.search(raw)
+                    if dm2:
+                        out["date_of_birth"] = (
+                            f"{dm2.group(1).zfill(2)}-{dm2.group(2).zfill(2)}-{dm2.group(3)}"
+                        )
+            continue
+
+        if not out["sex"] and re.search(r"\bSEX\b", upper):
+            raw = _extract_after_label(ln, r"\bSEX\b\s*[:;]?") or ""
+            if "FEMALE" in raw.upper():
+                out["sex"] = "FEMALE"
+            elif "MALE" in raw.upper():
+                out["sex"] = "MALE"
+            continue
+
+        if not out["address"] and ("ADDRESS" in upper or "TIRAHAN" in upper):
+            val = _extract_after_label(ln, r"(?:TIRAHAN\s*/\s*)?ADDRESS\s*[:;]?")
+            out["address"] = val or _clean_val(next_ln)
+            continue
+
+        if not out["nationality"] and "NATIONALITY" in upper:
+            out["nationality"] = _extract_after_label(ln, r"NATIONALITY\s*[:;]?")
+            continue
+
+        if not out["blood_type"] and "BLOOD TYPE" in upper:
+            raw = _extract_after_label(ln, r"BLOOD\s*TYPE\s*[:;]?")
+            if raw:
+                bm = re.search(r"\b(AB|A|B|O)[+-]?\b", raw.upper())
+                out["blood_type"] = bm.group(0) if bm else raw[:8]
+            continue
+
+        if not out["marital_status"] and "MARITAL STATUS" in upper:
+            out["marital_status"] = _extract_after_label(ln, r"MARITAL\s*STATUS\s*[:;]?")
+            continue
+
+    if not out["full_name"] and (given_names or last_name):
+        parts = [p for p in (given_names, middle_name, last_name) if p]
+        out["full_name"] = " ".join(parts)
+
+    return out
 
 
 def run_ocr(doc_type: str, image_data_url: str) -> dict[str, Any]:
     if doc_type == "ktp":
-        prompt = KTP_PROMPT
         model = KtpFields
+        parser = parse_ktp_text
+        required = ("nik", "nama", "tanggal_lahir")
     elif doc_type == "philsys":
-        prompt = PHILSYS_PROMPT
         model = PhilsysFields
+        parser = parse_philsys_text
+        required = ("pcn", "full_name", "date_of_birth")
     else:
         raise ValueError(f"unsupported docType: {doc_type}")
 
-    content = call_minimax_vlm(prompt, image_data_url)
-    fields_raw = extract_json_object(content)
+    image_bytes = decode_data_url(image_data_url)
+    text = run_tesseract(image_bytes)
+    fields_raw = parser(text)
     fields = model.model_validate(fields_raw).model_dump()
 
     warnings: list[str] = []
-    required = (
-        ("nik", "nama", "tanggal_lahir")
-        if doc_type == "ktp"
-        else ("pcn", "full_name", "date_of_birth")
-    )
     for key in required:
         if not fields.get(key):
             warnings.append(f"missing:{key}")

@@ -24,7 +24,7 @@ from . import auth as reviewer_auth
 from . import cases as case_store
 from . import media as media_store
 from .env import load_dotenv
-from .ocr import OCR_MAX_BYTES, OcrTimeoutError, run_ocr
+from .ocr import OCR_MAX_BYTES, OcrTimeoutError, is_ocr_configured, run_ocr
 from .rate_limit import RateLimiter
 
 BASE = Path(__file__).parent.resolve()
@@ -353,7 +353,7 @@ def ocr(req: OcrRequest, request: Request) -> dict[str, Any]:
     _maybe_purge()
     if not ocr_limiter.allow(_client_ip(request)):
         raise HTTPException(status_code=429, detail="rate limit")
-    if not os.environ.get("MINIMAX_API_KEY", "").strip():
+    if not is_ocr_configured():
         raise HTTPException(status_code=503, detail="OCR not configured")
     if req.docType not in ("ktp", "philsys"):
         raise HTTPException(status_code=422, detail="docType must be ktp or philsys")
