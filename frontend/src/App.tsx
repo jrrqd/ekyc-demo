@@ -502,7 +502,7 @@ export function App() {
   // ---------- Landing ----------
   if (flow === 'landing') {
     return (
-      <div className="app phone-shell">
+      <div className="app landing-shell">
         <SiteHeader />
         <LandingStep
           onStart={() => {
