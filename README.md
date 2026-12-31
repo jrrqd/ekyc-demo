@@ -1,56 +1,71 @@
-# eKYC Demo
+# eKYC Demo (ID OCR, On-Device Liveness, PAD & Human Review)
 
-Mobile-first identity verification demo: upload an Indonesian KTP or Philippine PhilSys ID, OCR via MiniMax, on-device face matching and liveness, then human-in-the-loop review.
+Mobile-first identity verification demo built for markets without a live authoritative national register: upload an Indonesian KTP or Philippine PhilSys ID, run self-hosted local OCR (no LLM, no external API), perform on-device face matching and active liveness/PAD, then route cases to a dual-task human review console.
 
-> Demo only. Not a regulated KYC product. Face recognition weights are for research and demo use. Rotate any API key that was pasted into chat.
+**Live demo:** https://radr.nxtdev.xyz/liveness/
 
-## What it does
+> Demo only. Not a regulated KYC product. Face recognition weights (`immich-app/buffalo_s`) are for research and demo use.
 
-1. Consent and document choice (KTP or PhilSys)
-2. ID upload or phone camera capture, with blur and glare checks
-3. OCR through a backend MiniMax proxy (`/v1/coding_plan/vlm`)
-4. Editable field review with NIK / PCN validation
-5. Masked oval face-frame liveness (MediaPipe in the browser)
-6. T&C + confirm-with-face
-7. Case submitted for manual review (liveness check + card matching tasks)
-8. Visitor case page with live status and "Delete my data now"
+## Architecture
 
-Liveness-only mode remains available from the landing page.
+```
+Browser (React 19 + TS + Vite)
+ ├── Upload ID + client blur/glare gate
+ ├── Card portrait embedding (MediaPipe FaceLandmarker + ONNX MobileFaceNet 112x112)
+ ├── Masked oval active liveness & PAD (blink, head pose, gaze, mouth)
+ └── Cosine face matching (ID portrait vs live selfies + 5s confirm-with-face)
+        │
+        ▼ HTTPS (nginx + strict CSP)
+Backend (FastAPI + SQLite WAL)
+ ├── POST /api/ocr       → local Tesseract 5 (ind+eng) over stdin (never hits disk)
+ │                         + deterministic KTP/PhilSys parsers & NIK typo repair
+ ├── POST /api/cases     → stores masked metadata + 7-day media outside web root
+ ├── /liveness/case/:tok → visitor status page (SHA-256 hashed token) + Delete Now
+ └── /liveness/review    → dual-task reviewer console (Liveness + Card matching)
+                           with constant-time passcode auth, HttpOnly HMAC cookies,
+                           and immutable audit log
+```
+
+## What it demonstrates
+
+1. **Zero-LLM, zero-vendor OCR:** Local Tesseract 5 (`ind+eng`) piped over `stdin` so ID images never touch disk, paired with deterministic KTP and PhilSys parsers plus NIK arithmetic validation (province/city/district + `DDMMYY` with `+40` day offset for women).
+2. **On-device biometrics & PAD:** MediaPipe FaceLandmarker (vendored WASM) and single-threaded `onnxruntime-web` MobileFaceNet run entirely in the browser.
+3. **Human-in-the-loop governance:** Automated decisions (`approved`, `review`, `rejected`) are advisory only; every case generates two manual tasks (`Liveness check` and `Card matching`) backed by an audit log.
+4. **Privacy & retention controls:** 7-day media auto-purge synced to SQLite (`media_deleted`), bounded per-IP rate limiting, strict CSP headers, and instant visitor self-deletion.
+5. **Interactive domain brief:** Built-in 5-slide presentation on the landing page covering *Manual eKYC Without a Single Source of Truth* (KTP forensics, fraud vectors, and ASEAN/EU compliance).
 
 ## Stack
 
-- React 19 + TypeScript + Vite
-- MediaPipe FaceLandmarker (vendored wasm) + onnxruntime-web MobileFaceNet
-- FastAPI + SQLite + on-disk case media (outside `public/`)
-- nginx + systemd on the VPS
+- **Frontend:** React 19, TypeScript, Vite, MediaPipe FaceLandmarker (vendored WASM), `onnxruntime-web` MobileFaceNet
+- **Backend:** FastAPI, SQLite (WAL mode), Tesseract 5 (`ind+eng`), stdlib-only runtime (no external LLM/SDK)
+- **Infra:** nginx reverse proxy + TLS + systemd on Ubuntu VPS
 
 ## Local dev
 
 ```bash
-# Terminal 1
+# Terminal 1 (frontend)
 cd frontend && npm install && npm run dev
 
-# Terminal 2
+# Terminal 2 (backend — requires `tesseract` with `ind` and `eng` tessdata)
 cd backend
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # fill MINIMAX_API_KEY and REVIEWER_PASSCODE
+cp .env.example .env   # set REVIEWER_PASSCODE and REVIEW_SECRET
 uvicorn app.main:app --reload --port 8000
 ```
 
-Open http://localhost:5173/liveness/
-
-Reviewer console: http://localhost:5173/liveness/review
+- App: http://localhost:5173/liveness/
+- Reviewer console: http://localhost:5173/liveness/review
 
 ## Tests
 
 ```bash
-cd frontend && npx vitest run    # 70 tests
-cd backend  && python -m pytest  # 34 tests
+cd frontend && npx vitest run
+cd backend  && python -m pytest
 ```
 
 ## Deploy
 
 See `AGENTS.md` for the VPS rsync stage-and-swap flow, `/etc/liveness.env`, and CSP verification.
 
-**Vercel** still builds the SPA only. OCR and case persistence need the VPS backend.
+**Vercel** builds the SPA only. Local Tesseract OCR and case persistence require the VPS backend.

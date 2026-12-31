@@ -1414,3 +1414,157 @@ button.primary:active:not(:disabled) {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+
+/* --------------------------------------------------------------------------
+ * Landing domain brief presentation deck
+ * -------------------------------------------------------------------------- */
+.deck-card {
+  margin-top: 16px;
+  padding: 20px 18px 20px;
+}
+.deck-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.deck-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.deck-header .eyebrow {
+  margin-bottom: 2px;
+}
+.deck-tag {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: var(--t-mono);
+  color: var(--text-muted);
+}
+.deck-counter {
+  font-family: var(--font-mono);
+  font-size: var(--t-mono);
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-radius: var(--r-pill);
+  padding: 3px 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.deck-title {
+  margin: 0 0 8px;
+  font-size: var(--t-h2);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+.deck-summary {
+  margin: 0 0 14px;
+  font-size: var(--t-sm);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.nik-diagram {
+  display: grid;
+  grid-template-columns: repeat(5, auto);
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 10px;
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  overflow-x: auto;
+}
+.nik-seg {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--line);
+  border-radius: var(--r-1);
+  min-width: 44px;
+}
+.nik-seg-accent {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.nik-seg code {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.nik-seg-accent code {
+  color: var(--accent-strong);
+}
+.nik-seg span {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.deck-points {
+  margin: 0 0 14px;
+  padding-left: 18px;
+  font-size: var(--t-sm);
+  color: var(--text-secondary);
+}
+.deck-points li {
+  margin-bottom: 8px;
+  line-height: 1.45;
+}
+.deck-points strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.deck-callout {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg-raised);
+  border-radius: 0 var(--r-1) var(--r-1) 0;
+  font-size: var(--t-small);
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.deck-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.deck-btn {
+  padding: 7px 14px;
+  font-size: var(--t-small);
+  border-radius: var(--r-pill);
+}
+.deck-dots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.deck-dot {
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-raised);
+  transition: width var(--t-fast) var(--ease-out), background var(--t-fast) var(--ease-out);
+}
+.deck-dot.active {
+  width: 20px;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .deck-dot {
+    transition: none;
+  }
+}
